@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -229,5 +230,160 @@ func TestReplayLog(t *testing.T) {
 	}
 	if got != "replayed" {
 		t.Fatalf("got %q, want %q", got, "replayed")
+	}
+}
+
+func TestOrderedStreamingUpdates(t *testing.T) {
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	c := NewPipeClient(t.TempDir(), "order-test", clientR, clientW)
+
+	const count = 60
+	go func() {
+		defer serverW.Close()
+		sc := bufio.NewScanner(serverR)
+		send := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = serverW.Write(append(b, '\n'))
+		}
+		for sc.Scan() {
+			var msg rpcMessage
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			switch msg.Method {
+			case "initialize":
+				send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "s"}})
+			case "session/prompt":
+				for i := 0; i < count; i++ {
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "s",
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": fmt.Sprintf("%d,", i)},
+							},
+						},
+					})
+				}
+				send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			}
+		}
+	}()
+
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+
+	timeout := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-c.Events:
+			if ev.Kind == EventReady {
+				goto ready
+			}
+		case <-timeout:
+			t.Fatal("timeout waiting for EventReady")
+		}
+	}
+ready:
+	go func() { _, _ = c.SendPrompt(context.Background(), "stream") }()
+
+	var got strings.Builder
+	chunks := 0
+	for chunks < count {
+		select {
+		case ev := <-c.Events:
+			if ev.Kind == EventAgentChunk {
+				got.WriteString(ev.Text)
+				chunks++
+			}
+		case <-timeout:
+			t.Fatalf("timeout after %d chunks", chunks)
+		}
+	}
+	var want strings.Builder
+	for i := 0; i < count; i++ {
+		fmt.Fprintf(&want, "%d,", i)
+	}
+	if got.String() != want.String() {
+		t.Fatalf("chunks arrived out of order:\ngot:  %s\nwant: %s", got.String(), want.String())
+	}
+}
+
+func TestMergeToolCallPreservesContentOnEmptySlice(t *testing.T) {
+	c := NewClient(t.TempDir(), "test", "", "")
+	old := "a"
+	c.mergeToolCall(ToolCall{
+		ToolCallID: "t1",
+		Title:      "Edit file",
+		Status:     "in_progress",
+		Content:    []ToolCallContent{{Type: "diff", Path: "a.go", OldText: &old, NewText: "b"}},
+	})
+	merged := c.mergeToolCall(ToolCall{
+		ToolCallID: "t1",
+		Status:     "completed",
+		Content:    []ToolCallContent{}, // non-nil empty slice must not wipe diff
+	})
+	if merged.Status != "completed" || len(merged.Content) != 1 || merged.Content[0].NewText != "b" {
+		t.Fatalf("mergeToolCall wiped content: %+v", merged)
+	}
+}
+
+func TestStderrFloodDoesNotDeadlock(t *testing.T) {
+	// Write 200 KB to stderr before sending initialize response on stdout.
+	script := `head -c 204800 /dev/zero | tr '\0' 'E' >&2; read line; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'; read line; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ok"}}'; sleep 0.2`
+	c := NewClient(t.TempDir(), "noisy", script, "")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-c.Events:
+			if ev.Kind == EventReady && ev.SessionID == "ok" {
+				return
+			}
+			if ev.Kind == EventError || ev.Kind == EventExit {
+				t.Fatalf("unexpected event before ready: %+v", ev)
+			}
+		case <-timeout:
+			t.Fatal("deadlocked on stderr flood")
+		}
+	}
+}
+
+func TestTerminalLifecycle(t *testing.T) {
+	c := NewClient(t.TempDir(), "term-test", "", "")
+	defer c.Stop()
+
+	id, err := c.terminalCreate(TerminalCreateParams{Command: "sh", Args: []string{"-c", "echo coffin-term"}})
+	if err != nil {
+		t.Fatalf("terminalCreate: %v", err)
+	}
+	status, err := c.terminalWait(id)
+	if err != nil {
+		t.Fatalf("terminalWait: %v", err)
+	}
+	if status.ExitCode == nil || *status.ExitCode != 0 {
+		t.Fatalf("unexpected exit status: %+v", status)
+	}
+	out, err := c.terminalOutput(id)
+	if err != nil {
+		t.Fatalf("terminalOutput: %v", err)
+	}
+	if !strings.Contains(out.Output, "coffin-term") {
+		t.Fatalf("unexpected terminal output: %q", out.Output)
+	}
+	c.terminalRelease(id)
+	if _, err := c.terminalOutput(id); err == nil {
+		t.Fatal("expected error after terminalRelease")
 	}
 }

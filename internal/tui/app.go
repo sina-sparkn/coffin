@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 
+	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
@@ -84,6 +85,11 @@ type promptDoneMsg struct {
 	stop      string
 	err       error
 }
+type modeSetMsg struct {
+	sessionID int
+	modeID    string
+	err       error
+}
 type shellDoneMsg struct {
 	sessionID int
 	blockIdx  int
@@ -93,24 +99,31 @@ type shellDoneMsg struct {
 type filesIndexedMsg struct {
 	files []string
 }
-type noticeMsg string
+type startAgentMsg struct {
+	agent     agents.Agent
+	resumeID  string
+	sessionPK int64
+	title     string
+	cwd       string
+}
 
 type slashItem struct {
-	name string
-	desc string
-	hint string
+	name    string
+	desc    string
+	hint    string
+	builtin bool
 }
 
 var builtinCommands = []slashItem{
-	{name: "help", desc: "Show keybindings and commands"},
-	{name: "new", desc: "Open Agent Store to start another session"},
-	{name: "sessions", desc: "Resume a saved SQLite session"},
-	{name: "rename", desc: "Rename current session", hint: "<title>"},
-	{name: "mode", desc: "Switch or list agent modes", hint: "[id]"},
-	{name: "clear", desc: "Clear local conversation view"},
-	{name: "thoughts", desc: "Toggle agent reasoning blocks"},
-	{name: "close", desc: "Close current session tab"},
-	{name: "quit", desc: "Exit coffin"},
+	{name: "help", desc: "Show keybindings and commands", builtin: true},
+	{name: "new", desc: "Open Agent Store to start another session", builtin: true},
+	{name: "sessions", desc: "Resume a saved SQLite session", builtin: true},
+	{name: "rename", desc: "Rename current session", hint: "<title>", builtin: true},
+	{name: "mode", desc: "Switch or list agent modes", hint: "[id]", builtin: true},
+	{name: "clear", desc: "Clear local conversation view", builtin: true},
+	{name: "thoughts", desc: "Toggle agent reasoning blocks", builtin: true},
+	{name: "close", desc: "Close current session tab", builtin: true},
+	{name: "quit", desc: "Exit coffin", builtin: true},
 }
 
 // Model is the single Bubble Tea v2 model driving Coffin.
@@ -122,6 +135,7 @@ type Model struct {
 	promptHist   *store.History
 	shellHist    *store.History
 	histIdx      int
+	histDraft    string
 	width        int
 	height       int
 	mode         viewMode
@@ -130,10 +144,16 @@ type Model struct {
 	showThoughts bool
 	notice       string
 	md           *glamour.TermRenderer
+	spin         spinner.Model
+	spinning     bool
+
+	// Left directory finder
+	dirs dirFinder
 
 	// Launcher state
 	catalog        []agents.Agent
 	filteredAgents []agents.Agent
+	agentAvail     map[string]bool
 	launcherFilter textinput.Model
 	launcherCursor int
 
@@ -165,6 +185,7 @@ type Options struct {
 	CWD          string
 	DB           *store.DB
 	InitialAgent *agents.Agent
+	Notice       string
 }
 
 // New constructs a Coffin TUI model.
@@ -177,16 +198,21 @@ func New(opts Options) Model {
 
 	lf := textinput.New()
 	lf.Placeholder = "Search agents or type :command acp ..."
+	lf.Prompt = "> "
+	lf.SetStyles(t.TextInputStyles())
 	lf.Focus()
 
 	ta := textarea.New()
 	ta.Placeholder = "Ask the agent… (@file, /cmd, !shell)"
+	ta.Prompt = ""
 	ta.ShowLineNumbers = false
 	ta.SetHeight(3)
+	ta.SetStyles(t.TextareaStyles())
 	ta.Focus()
 	ta.CharLimit = 0
 
 	cat := agents.Catalog()
+	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(t.Spinner))
 	m := Model{
 		theme:          t,
 		cwd:            cwd,
@@ -199,13 +225,26 @@ func New(opts Options) Model {
 		height:         30,
 		mode:           modeLauncher,
 		showThoughts:   true,
+		notice:         opts.Notice,
+		spin:           sp,
 		catalog:        cat,
 		filteredAgents: cat,
+		agentAvail:     refreshAvailability(cat),
+		dirs:           newDirFinder(t, cwd),
 		launcherFilter: lf,
 		input:          ta,
 		initialAgent:   opts.InitialAgent,
 	}
+	m.md = newMarkdownRenderer(m.chatWidth())
 	return m
+}
+
+func refreshAvailability(cat []agents.Agent) map[string]bool {
+	avail := make(map[string]bool, len(cat))
+	for _, a := range cat {
+		avail[a.Identity] = a.Available()
+	}
+	return avail
 }
 
 func (m Model) Init() tea.Cmd {
@@ -214,14 +253,6 @@ func (m Model) Init() tea.Cmd {
 		cmds = append(cmds, func() tea.Msg { return startAgentMsg{agent: *m.initialAgent} })
 	}
 	return tea.Batch(cmds...)
-}
-
-type startAgentMsg struct {
-	agent     agents.Agent
-	resumeID  string
-	sessionPK int64
-	title     string
-	cwd       string
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -237,10 +268,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.files = msg.files
 		return m, nil
 
-	case noticeMsg:
-		m.notice = string(msg)
-		return m, nil
-
 	case startAgentMsg:
 		return m.launchSession(msg.agent, msg.resumeID, msg.sessionPK, msg.title, msg.cwd)
 
@@ -250,24 +277,57 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case promptDoneMsg:
 		return m.handlePromptDone(msg)
 
+	case modeSetMsg:
+		s := m.findSession(msg.sessionID)
+		if s == nil {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.notice = "mode failed: " + msg.err.Error()
+			s.blocks = append(s.blocks, &block{kind: blockError, text: "set mode failed: " + msg.err.Error()})
+			if s == m.activeSession() {
+				m.refreshViewport(s)
+			} else {
+				s.dirty = true
+			}
+			return m, nil
+		}
+		s.currentMode = msg.modeID
+		m.notice = "mode: " + msg.modeID
+		return m, nil
+
 	case shellDoneMsg:
 		if s := m.findSession(msg.sessionID); s != nil && msg.blockIdx < len(s.blocks) {
 			b := s.blocks[msg.blockIdx]
 			b.text = msg.output
 			code := msg.exitCode
 			b.exitCode = &code
-			s.dirty = true
-			m.refreshViewport(s)
+			if s == m.activeSession() {
+				m.refreshViewport(s)
+			} else {
+				s.dirty = true
+			}
 		}
 		return m, nil
+
+	case spinner.TickMsg:
+		if !m.hasActiveSpinner() {
+			m.spinning = false
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.spin, cmd = m.spin.Update(msg)
+		return m, cmd
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
 
-	// Pass other messages to active input widget.
 	var cmd tea.Cmd
-	if m.mode == modeLauncher && m.overlay == overlayNone {
+	if m.dirs.focused && m.overlay == overlayNone {
+		m.dirs.filter, cmd = m.dirs.filter.Update(msg)
+		m.dirs.applyFilter()
+	} else if m.mode == modeLauncher && m.overlay == overlayNone {
 		m.launcherFilter, cmd = m.launcherFilter.Update(msg)
 		m.filterCatalog()
 	} else if m.overlay == overlayNone && m.mode == modeChat {
@@ -285,53 +345,192 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 
-	// Modal overlays capture all keys first.
 	switch m.overlay {
 	case overlayPermission:
 		return m.handlePermissionKey(key)
 	case overlaySessions:
 		return m.handleSessionsKey(key)
 	case overlayHelp:
-		if key == "esc" || key == "f1" || key == "enter" || key == "q" {
+		if key == "esc" || key == "f1" || key == "ctrl+g" || key == "enter" || key == "q" {
 			m.overlay = overlayNone
 		}
 		return m, nil
 	}
 
-	// Global shortcuts.
-	switch key {
-	case "f1":
+	if key == "f1" || key == "ctrl+g" {
 		m.overlay = overlayHelp
 		return m, nil
-	case "ctrl+r":
+	}
+	if key == "ctrl+b" {
+		m.dirs.open = !m.dirs.open
+		if !m.dirs.open {
+			m.dirs.focused = false
+			m.dirs.filter.Blur()
+			m.focusMainInput()
+		} else if m.dirWidth() > 0 {
+			m.dirs.reload()
+		} else {
+			m.notice = fmt.Sprintf("terminal too narrow for DIRS (%d cols, need 64+)", m.width)
+		}
+		m.md = newMarkdownRenderer(m.chatWidth())
+		m.resizeViewports()
+		return m, nil
+	}
+	if key == "shift+tab" {
+		m.openAndFocusDirs()
+		return m, nil
+	}
+	if key == "ctrl+r" {
 		m.openSessionsModal()
 		return m, nil
-	case "ctrl+n":
-		m.mode = modeLauncher
-		m.launcherFilter.Focus()
-		return m, nil
-	case "ctrl+d":
-		if m.mode == modeChat {
-			m.sidebarOpen = !m.sidebarOpen
-			m.md = newMarkdownRenderer(m.chatWidth())
-			m.resizeViewports()
-		}
-		return m, nil
+	}
+
+	if m.dirs.focused && m.dirWidth() > 0 {
+		return m.handleDirKey(msg)
 	}
 
 	if m.mode == modeLauncher {
 		return m.handleLauncherKey(msg)
 	}
+
+	switch key {
+	case "ctrl+n":
+		m.agentAvail = refreshAvailability(m.catalog)
+		m.mode = modeLauncher
+		m.launcherFilter.Focus()
+		return m, nil
+	case "ctrl+d":
+		m.sidebarOpen = !m.sidebarOpen
+		m.md = newMarkdownRenderer(m.chatWidth())
+		m.resizeViewports()
+		return m, nil
+	}
 	return m.handleChatKey(msg)
+}
+
+func (m *Model) focusMainInput() {
+	if m.mode == modeLauncher {
+		m.launcherFilter.Focus()
+		m.input.Blur()
+	} else {
+		m.input.Focus()
+		m.launcherFilter.Blur()
+	}
+}
+
+func (m *Model) openAndFocusDirs() {
+	if m.width < 64 {
+		m.notice = fmt.Sprintf("terminal too narrow for DIRS (%d cols, need 64+)", m.width)
+		return
+	}
+	if !m.dirs.open {
+		m.dirs.open = true
+		m.dirs.reload()
+		m.md = newMarkdownRenderer(m.chatWidth())
+		m.resizeViewports()
+	}
+	m.toggleDirFocus()
+}
+
+func (m *Model) toggleDirFocus() {
+	if m.dirs.focused {
+		m.dirs.focused = false
+		m.dirs.filter.Blur()
+		m.focusMainInput()
+	} else {
+		m.dirs.focused = true
+		m.dirs.reload()
+		m.dirs.filter.Focus()
+		m.launcherFilter.Blur()
+		m.input.Blur()
+	}
+}
+
+func (m Model) handleDirKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	switch key {
+	case "esc", "tab":
+		m.toggleDirFocus()
+		return m, nil
+	case "up", "ctrl+p":
+		if m.dirs.cursor > 0 {
+			m.dirs.cursor--
+		}
+		return m, nil
+	case "down", "ctrl+n":
+		if m.dirs.cursor < len(m.dirs.filtered)-1 {
+			m.dirs.cursor++
+		}
+		return m, nil
+	case "backspace", "left":
+		if m.dirs.filter.Value() == "" {
+			if m.dirs.goUp() {
+				return m, m.switchCWD(m.dirs.browse)
+			}
+			return m, nil
+		}
+	case "enter":
+		target, isDir, ok := m.dirs.selected()
+		if !ok {
+			return m, nil
+		}
+		if isDir {
+			m.dirs.setBrowse(target)
+			return m, m.switchCWD(m.dirs.browse)
+		}
+		// File selected: attach as @path inside the active project root.
+		rel, err := filepath.Rel(m.cwd, target)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			m.notice = "open file's folder first to @-attach"
+			return m, nil
+		}
+		if m.mode == modeChat {
+			token := "@" + rel + " "
+			if strings.Contains(rel, " ") {
+				token = `@"` + rel + `" `
+			}
+			m.input.InsertString(token)
+			m.toggleDirFocus()
+			m.notice = "attached " + rel
+		} else {
+			m.notice = "file: " + rel + " (launch an agent to chat about it)"
+		}
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.dirs.filter, cmd = m.dirs.filter.Update(msg)
+	m.dirs.applyFilter()
+	return m, cmd
+}
+
+func (m *Model) switchCWD(newDir string) tea.Cmd {
+	m.cwd = newDir
+	m.branch = detectGitBranch(newDir)
+	m.promptHist = store.LoadHistory(newDir, "prompt")
+	m.shellHist = store.LoadHistory(newDir, "shell")
+	m.histIdx = -1
+	m.histDraft = ""
+	if m.mode == modeChat {
+		m.notice = "cwd: " + prettyDir(newDir) + " (ctrl+n new session here)"
+	} else {
+		m.notice = "cwd: " + prettyDir(newDir)
+	}
+	return indexFilesCmd(newDir)
 }
 
 func (m Model) handleLauncherKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	switch key {
+	case "tab":
+		m.openAndFocusDirs()
+		return m, nil
 	case "esc":
 		if len(m.sessions) > 0 {
 			m.mode = modeChat
 			m.input.Focus()
+			if s := m.activeSession(); s != nil && s.dirty {
+				m.refreshViewport(s)
+			}
 			return m, nil
 		}
 		m.stopAll()
@@ -348,8 +547,12 @@ func (m Model) handleLauncherKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		val := strings.TrimSpace(m.launcherFilter.Value())
-		if strings.HasPrefix(val, ":") && len(val) > 1 {
-			a := agents.Custom(strings.TrimSpace(val[1:]))
+		if strings.HasPrefix(val, ":") {
+			cmd := strings.TrimSpace(val[1:])
+			if cmd == "" {
+				return m, nil
+			}
+			a := agents.Custom(cmd)
 			m.launcherFilter.SetValue("")
 			m.filterCatalog()
 			return m.launchSession(a, "", 0, "", m.cwd)
@@ -390,7 +593,6 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	s := m.activeSession()
 
-	// Tab switching.
 	switch key {
 	case "ctrl+[":
 		m.switchTab(-1)
@@ -399,7 +601,9 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.switchTab(1)
 		return m, nil
 	case "ctrl+w":
-		return m.closeActiveSession()
+		if strings.TrimSpace(m.input.Value()) == "" {
+			return m.closeActiveSession()
+		}
 	case "pgup":
 		if s != nil {
 			s.followBottom = false
@@ -420,6 +624,9 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if idx < len(m.sessions) {
 			m.activeIdx = idx
 			m.notice = ""
+			if ss := m.activeSession(); ss != nil && ss.dirty {
+				m.refreshViewport(ss)
+			}
 		}
 		return m, nil
 	}
@@ -439,9 +646,11 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "tab", "enter":
 			m.acceptAtCompletion(m.atMatches[m.atCursor])
+			m.resizeViewports()
 			return m, nil
 		case "esc":
 			m.atActive = false
+			m.resizeViewports()
 			return m, nil
 		}
 	}
@@ -458,11 +667,36 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "tab":
-			m.input.SetValue("/" + m.slMatches[m.slCursor].name + " ")
+			sel := m.slMatches[m.slCursor]
+			m.input.SetValue("/" + sel.name + " ")
+			m.input.CursorEnd()
 			m.slActive = false
+			m.resizeViewports()
 			return m, nil
+		case "enter":
+			sel := m.slMatches[m.slCursor]
+			typed := strings.TrimPrefix(strings.TrimSpace(m.input.Value()), "/")
+			if typed != sel.name || sel.hint != "" {
+				suffix := ""
+				if sel.hint != "" {
+					suffix = " "
+				}
+				m.input.SetValue("/" + sel.name + suffix)
+				m.input.CursorEnd()
+				m.slActive = false
+				m.resizeViewports()
+				if sel.hint != "" || !sel.builtin {
+					return m, nil
+				}
+			}
+			m.input.Reset()
+			m.slActive = false
+			m.histIdx = -1
+			m.resizeViewports()
+			return m.submitInput("/" + sel.name)
 		case "esc":
 			m.slActive = false
+			m.resizeViewports()
 			return m, nil
 		}
 	}
@@ -475,7 +709,13 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case "alt+enter", "ctrl+j":
+	case "tab":
+		if strings.TrimSpace(m.input.Value()) == "" {
+			m.openAndFocusDirs()
+			return m, nil
+		}
+
+	case "shift+enter", "alt+enter", "ctrl+j":
 		m.input.InsertString("\n")
 		m.updateCompletions()
 		return m, nil
@@ -489,18 +729,32 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.atActive = false
 		m.slActive = false
 		m.histIdx = -1
+		m.histDraft = ""
+		m.resizeViewports()
 		return m.submitInput(text)
 
 	case "up":
-		if m.input.Line() == 0 && strings.TrimSpace(m.input.Value()) == "" {
+		if m.input.Line() == 0 && (m.histIdx != -1 || strings.TrimSpace(m.input.Value()) == "") {
 			m.recallHistory(-1)
+			return m, nil
+		}
+	case "down":
+		if m.histIdx != -1 && m.input.Line() >= m.input.LineCount()-1 {
+			m.recallHistory(1)
 			return m, nil
 		}
 	}
 
+	wasPopup := m.atActive || m.slActive
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	if msg.String() != "up" && msg.String() != "down" {
+		m.histIdx = -1
+	}
 	m.updateCompletions()
+	if (m.atActive || m.slActive) != wasPopup {
+		m.resizeViewports()
+	}
 	return m, cmd
 }
 
@@ -510,19 +764,27 @@ func (m *Model) recallHistory(delta int) {
 		return
 	}
 	if m.histIdx == -1 {
+		if delta >= 0 {
+			return
+		}
+		m.histDraft = m.input.Value()
 		m.histIdx = len(items) - 1
 	} else {
-		m.histIdx += delta
-	}
-	if m.histIdx < 0 {
-		m.histIdx = 0
-	}
-	if m.histIdx >= len(items) {
-		m.histIdx = -1
-		m.input.Reset()
-		return
+		next := m.histIdx + delta
+		if next < 0 {
+			next = 0
+		}
+		if next >= len(items) {
+			m.histIdx = -1
+			m.input.SetValue(m.histDraft)
+			m.input.CursorEnd()
+			m.histDraft = ""
+			return
+		}
+		m.histIdx = next
 	}
 	m.input.SetValue(items[m.histIdx])
+	m.input.CursorEnd()
 }
 
 func (m Model) handlePermissionKey(key string) (tea.Model, tea.Cmd) {
@@ -583,9 +845,36 @@ func (m *Model) resolvePermission(outcome acp.RequestPermissionOutcome) {
 	default:
 	}
 	if s := m.findSession(p.sessionIdx); s != nil && s.state == stateAsking {
-		s.state = stateBusy
+		hasMore := false
+		for _, q := range m.permQueue {
+			if q.sessionIdx == p.sessionIdx {
+				hasMore = true
+				break
+			}
+		}
+		if !hasMore {
+			s.state = stateBusy
+		}
 	}
 	if len(m.permQueue) == 0 {
+		m.overlay = overlayNone
+	}
+}
+
+func (m *Model) dropPermissionsForSession(sessionID int) {
+	var kept []*permRequest
+	for _, p := range m.permQueue {
+		if p.sessionIdx == sessionID {
+			select {
+			case p.reply <- acp.RequestPermissionOutcome{Outcome: "cancelled"}:
+			default:
+			}
+			continue
+		}
+		kept = append(kept, p)
+	}
+	m.permQueue = kept
+	if len(m.permQueue) == 0 && m.overlay == overlayPermission {
 		m.overlay = overlayNone
 	}
 }
@@ -689,7 +978,24 @@ func (m Model) launchSession(a agents.Agent, resumeID string, sessionPK int64, t
 		m.refreshViewport(s)
 		return m, nil
 	}
-	return m, waitACPEvent(sid, c.Events)
+	return m, tea.Batch(waitACPEvent(sid, c.Events), m.ensureSpinner())
+}
+
+func (m *Model) hasActiveSpinner() bool {
+	for _, s := range m.sessions {
+		if s.state == stateConnecting || s.state == stateBusy {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) ensureSpinner() tea.Cmd {
+	if m.spinning {
+		return nil
+	}
+	m.spinning = true
+	return m.spin.Tick
 }
 
 func waitACPEvent(sessionID int, ch <-chan acp.Event) tea.Cmd {
@@ -796,17 +1102,25 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 
 	case acp.EventExit:
 		s.state = stateExited
+		m.dropPermissionsForSession(sessionID)
 		msg := "Agent exited."
 		if ev.Err != nil {
 			msg = "Agent exited: " + ev.Err.Error()
 		}
 		s.blocks = append(s.blocks, &block{kind: blockSystem, text: msg})
-		m.refreshViewport(s)
+		if s == m.activeSession() {
+			m.refreshViewport(s)
+		} else {
+			s.dirty = true
+		}
 		return m, nil
 	}
 
-	s.dirty = true
-	m.refreshViewport(s)
+	if s == m.activeSession() && m.mode == modeChat {
+		m.refreshViewport(s)
+	} else {
+		s.dirty = true
+	}
 	return m, waitACPEvent(sessionID, s.client.Events)
 }
 
@@ -825,7 +1139,11 @@ func (m Model) handlePromptDone(msg promptDoneMsg) (tea.Model, tea.Cmd) {
 	} else if msg.stop != "" && msg.stop != "end_turn" {
 		s.blocks = append(s.blocks, &block{kind: blockSystem, text: "turn ended: " + msg.stop})
 	}
-	m.refreshViewport(s)
+	if s == m.activeSession() && m.mode == modeChat {
+		m.refreshViewport(s)
+	} else {
+		s.dirty = true
+	}
 	return m, nil
 }
 
@@ -835,7 +1153,6 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Built-in slash commands.
 	if strings.HasPrefix(text, "/") {
 		fields := strings.Fields(text)
 		cmd := strings.TrimPrefix(fields[0], "/")
@@ -845,6 +1162,7 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 			m.overlay = overlayHelp
 			return m, nil
 		case "new":
+			m.agentAvail = refreshAvailability(m.catalog)
 			m.mode = modeLauncher
 			m.launcherFilter.Focus()
 			return m, nil
@@ -867,7 +1185,7 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 				if m.db != nil && s.sessionPK != 0 {
 					_ = m.db.RenameSession(s.sessionPK, arg)
 				}
-				m.notice = "renamed session to " + arg
+				m.notice = "renamed: " + arg
 			}
 			return m, nil
 		case "mode":
@@ -884,19 +1202,19 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 				m.refreshViewport(s)
 				return m, nil
 			}
-			go func(c *acp.Client, id string) { _ = c.SetMode(context.Background(), id) }(s.client, arg)
-			s.currentMode = arg
-			return m, nil
+			sid := s.id
+			client := s.client
+			return m, func() tea.Msg {
+				return modeSetMsg{sessionID: sid, modeID: arg, err: client.SetMode(context.Background(), arg)}
+			}
 		case "close":
 			return m.closeActiveSession()
 		case "quit", "exit":
 			m.stopAll()
 			return m, tea.Quit
 		}
-		// Unknown slash command falls through to the agent itself.
 	}
 
-	// Shell mode (!cmd or $cmd).
 	if strings.HasPrefix(text, "!") || strings.HasPrefix(text, "$") {
 		shellCmd := strings.TrimSpace(text[1:])
 		if shellCmd == "" {
@@ -911,7 +1229,7 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 	}
 
 	if s.state != stateIdle {
-		m.notice = "agent is not ready yet"
+		m.notice = "agent is not ready"
 		return m, nil
 	}
 
@@ -929,10 +1247,10 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 
 	sid := s.id
 	client := s.client
-	return m, func() tea.Msg {
+	return m, tea.Batch(func() tea.Msg {
 		resp, err := client.SendPrompt(context.Background(), text)
 		return promptDoneMsg{sessionID: sid, stop: resp.StopReason, err: err}
-	}
+	}, m.ensureSpinner())
 }
 
 func runShellCmd(sessionID, blockIdx int, cwd, command string) tea.Cmd {
@@ -961,7 +1279,6 @@ func (m *Model) updateCompletions() {
 	m.atActive = false
 	m.slActive = false
 
-	// Slash command menu only at start of prompt without spaces.
 	if strings.HasPrefix(val, "/") && !strings.ContainsAny(val, " \t\n") {
 		q := strings.ToLower(strings.TrimPrefix(val, "/"))
 		var matches []slashItem
@@ -991,9 +1308,8 @@ func (m *Model) updateCompletions() {
 		return
 	}
 
-	// @file picker matches the last token if it begins with '@'.
 	if idx := strings.LastIndexAny(val, " \t\n"); idx+1 < len(val) && val[idx+1] == '@' {
-		q := strings.ToLower(val[idx+2:])
+		q := strings.ToLower(strings.TrimPrefix(val[idx+2:], `"`))
 		var matches []string
 		for _, f := range m.files {
 			if q == "" || strings.Contains(strings.ToLower(f), q) {
@@ -1021,6 +1337,7 @@ func (m *Model) acceptAtCompletion(path string) {
 		replacement = `@"` + path + `" `
 	}
 	m.input.SetValue(val[:idx+1] + replacement)
+	m.input.CursorEnd()
 	m.atActive = false
 }
 
@@ -1075,6 +1392,9 @@ func (m *Model) switchTab(delta int) {
 	}
 	m.activeIdx = (m.activeIdx + delta + len(m.sessions)) % len(m.sessions)
 	m.notice = ""
+	if s := m.activeSession(); s != nil && s.dirty {
+		m.refreshViewport(s)
+	}
 }
 
 func (m Model) closeActiveSession() (tea.Model, tea.Cmd) {
@@ -1082,21 +1402,33 @@ func (m Model) closeActiveSession() (tea.Model, tea.Cmd) {
 	if s == nil {
 		return m, nil
 	}
+	m.dropPermissionsForSession(s.id)
 	if s.client != nil {
 		s.client.Stop()
 	}
 	m.sessions = append(m.sessions[:m.activeIdx], m.sessions[m.activeIdx+1:]...)
 	if len(m.sessions) == 0 {
 		m.activeIdx = 0
+		m.agentAvail = refreshAvailability(m.catalog)
 		m.mode = modeLauncher
 		m.launcherFilter.Focus()
 	} else if m.activeIdx >= len(m.sessions) {
 		m.activeIdx = len(m.sessions) - 1
 	}
+	if ss := m.activeSession(); ss != nil && ss.dirty {
+		m.refreshViewport(ss)
+	}
 	return m, nil
 }
 
 func (m *Model) stopAll() {
+	for _, p := range m.permQueue {
+		select {
+		case p.reply <- acp.RequestPermissionOutcome{Outcome: "cancelled"}:
+		default:
+		}
+	}
+	m.permQueue = nil
 	for _, s := range m.sessions {
 		if s.client != nil {
 			s.client.Stop()
@@ -1104,34 +1436,61 @@ func (m *Model) stopAll() {
 	}
 }
 
+func (m *Model) popupLines() int {
+	if m.atActive && len(m.atMatches) > 0 {
+		return len(m.atMatches) + 2
+	}
+	if m.slActive && len(m.slMatches) > 0 {
+		return min(8, len(m.slMatches)) + 2
+	}
+	return 0
+}
+
+func (m *Model) dirWidth() int {
+	if !m.dirs.open || m.width < 64 {
+		return 0
+	}
+	return min(28, max(20, m.width/5))
+}
+
 func (m *Model) sidebarWidth() int {
 	if !m.sidebarOpen || m.width < 88 {
+		return 0
+	}
+	if m.dirWidth() > 0 && m.width < 116 {
 		return 0
 	}
 	return min(32, max(24, m.width/4))
 }
 
 func (m *Model) chatWidth() int {
-	sw := m.sidebarWidth()
-	if sw > 0 {
-		return max(32, m.width-sw-3)
+	w := m.width - 2
+	if dw := m.dirWidth(); dw > 0 {
+		w -= dw + 1
 	}
-	return max(32, m.width-2)
+	if sw := m.sidebarWidth(); sw > 0 {
+		w -= sw + 1
+	}
+	return max(32, w)
 }
 
 func (m *Model) chatHeight() int {
-	// header(1) + tabs(1) + separator(1) + input(3) + footer(1) + padding(1)
-	return max(6, m.height-8)
+	// header(1) + tabs(1) + rounded composer(5) + footer(1) + popup
+	return max(4, m.height-8-m.popupLines())
 }
 
 func (m *Model) resizeViewports() {
 	cw := m.chatWidth()
 	ch := m.chatHeight()
-	m.input.SetWidth(max(20, cw-6))
+	m.input.SetWidth(max(16, m.width-10))
 	for _, s := range m.sessions {
 		s.vp.SetWidth(cw)
 		s.vp.SetHeight(ch)
-		m.refreshViewport(s)
+		if s == m.activeSession() {
+			m.refreshViewport(s)
+		} else {
+			s.dirty = true
+		}
 	}
 }
 
@@ -1157,7 +1516,7 @@ func (m Model) View() tea.View {
 	switch m.overlay {
 	case overlayPermission:
 		if len(m.permQueue) > 0 {
-			body = renderPermissionModal(m.theme, m.permQueue[0], m.width, m.height)
+			body = renderPermissionModal(m.theme, m.permQueue[0], len(m.permQueue), m.width, m.height)
 		}
 	case overlaySessions:
 		body = renderSessionsModal(m.theme, m.savedSessions, m.sessCursor, m.width, m.height)
@@ -1194,15 +1553,38 @@ func (m Model) windowTitle() string {
 
 func (m Model) viewLauncher() string {
 	t := m.theme
-	var lines []string
-	lines = append(lines, t.RenderHeader(m.width, prettyDir(m.cwd)+" • f1 help"))
-	lines = append(lines, "")
-	lines = append(lines, "  "+t.Gradient("COFFIN")+" "+t.Muted.Render("— Universal ACP Agent Shell"))
-	lines = append(lines, "  "+m.launcherFilter.View())
-	lines = append(lines, t.SectionLine.Render("  "+strings.Repeat(styles.SectionRule, max(10, m.width-4))))
-	lines = append(lines, "")
+	header := t.RenderHeader(m.width, prettyDir(m.cwd)+" • ctrl+b dirs • f1/ctrl+g help")
 
-	maxRows := max(6, m.height-11)
+	dw := m.dirWidth()
+	mainW := m.width - 2
+	if dw > 0 {
+		mainW = max(32, m.width-dw-3)
+	}
+	bodyH := max(8, m.height-3)
+
+	readyCount := 0
+	for _, a := range m.catalog {
+		if m.agentAvail[a.Identity] {
+			readyCount++
+		}
+	}
+	heroLine := t.Gradient("COFFIN") + " " + t.Muted.Render("Universal ACP Agent Shell") + "  " +
+		t.BadgeSuccess.Render(fmt.Sprintf("%d ready", readyCount)) + " " +
+		t.BadgeSubtle.Render(fmt.Sprintf("%d agents", len(m.catalog)))
+	hero := t.HeroCard.Width(mainW).Render(styles.Truncate(heroLine, max(16, mainW-6)))
+	// Use un-truncated hero when it fits cleanly.
+	if lipgloss.Width(heroLine) <= max(16, mainW-6) {
+		hero = t.HeroCard.Width(mainW).Render(heroLine)
+	}
+
+	m.launcherFilter.SetWidth(max(12, mainW-6))
+	filterBox := t.FilterBox.Width(mainW).Render(m.launcherFilter.View())
+
+	var lines []string
+	lines = append(lines, hero, filterBox)
+
+	// Reserve hero(3) + filter(3) + desc(1) = 7 lines.
+	maxRows := max(3, bodyH-7)
 	start := 0
 	if m.launcherCursor >= maxRows {
 		start = m.launcherCursor - maxRows + 1
@@ -1210,33 +1592,66 @@ func (m Model) viewLauncher() string {
 	end := min(len(m.filteredAgents), start+maxRows)
 	for i := start; i < end; i++ {
 		a := m.filteredAgents[i]
-		prefix := "  "
-		nameStyle := t.Subtle
-		if i == m.launcherCursor {
-			prefix = t.Key.Render("▸ ")
-			nameStyle = lipgloss.NewStyle().Foreground(t.FgBase).Bold(true)
+		selected := !m.dirs.focused && i == m.launcherCursor
+		nameText := fmt.Sprintf("%-22s", styles.Truncate(a.Name, 22))
+		typeChip := t.BadgeSubtle.Render("CODE")
+		if a.Type == "chat" {
+			typeChip = t.BadgeInfo.Render("CHAT")
 		}
-		avail := t.Muted.Render("not on PATH")
-		if a.Available() {
-			avail = t.IconSuccess.Render("✓ ready")
+		avail := t.Muted.Render("missing")
+		if m.agentAvail[a.Identity] {
+			avail = t.BadgeSuccess.Render("ready")
 		}
 		rec := ""
 		if a.Recommended {
 			rec = " " + t.BadgePrimary.Render("TOP")
 		}
-		row := fmt.Sprintf("  %s%-24s %s  %s%s", prefix, nameStyle.Render(a.Name), avail, t.Muted.Render(a.Command), rec)
-		lines = append(lines, row)
+		if selected {
+			row := t.Key.Render("▸ ") + nameText + " " + typeChip + " " + avail + "  " + t.Muted.Render(styles.Truncate(a.Command, max(8, mainW-48))) + rec
+			lines = append(lines, t.RowSelected.Width(mainW).Render(row))
+		} else {
+			row := "  " + t.Subtle.Render(nameText) + " " + typeChip + " " + avail + "  " + t.Muted.Render(styles.Truncate(a.Command, max(8, mainW-48))) + rec
+			lines = append(lines, row)
+		}
 	}
 	if len(m.filteredAgents) == 0 {
 		lines = append(lines, t.Muted.Render("  No matching agents. Tip: type :<command> to run any custom ACP agent."))
+	} else if m.launcherCursor >= 0 && m.launcherCursor < len(m.filteredAgents) {
+		sel := m.filteredAgents[m.launcherCursor]
+		desc := sel.Description
+		if !m.agentAvail[sel.Identity] && sel.InstallHint != "" {
+			desc = "install: " + sel.InstallHint
+		}
+		lines = append(lines, "  "+t.Muted.Render(styles.Truncate(desc, max(10, mainW-4))))
 	}
-	lines = append(lines, "")
-	footer := "enter launch • :cmd custom acp • ctrl+r resume • f1 help • ctrl+c quit"
+
+	mainPane := lipgloss.NewStyle().Width(mainW).Height(bodyH).Render(strings.Join(lines, "\n"))
+	if dw > 0 {
+		mainPane = lipgloss.JoinHorizontal(lipgloss.Top, m.dirs.view(t, m.cwd, dw, bodyH), " ", mainPane)
+	}
+
+	footer := m.shortcutBar()
+	return strings.Join([]string{header, mainPane, footer}, "\n")
+}
+
+func (m Model) shortcutBar() string {
+	t := m.theme
+	hint := func(k, label string) string {
+		return t.Key.Render(k) + " " + t.Muted.Render(label)
+	}
+	var items []string
 	if len(m.sessions) > 0 {
-		footer = "esc back to chat • " + footer
+		items = append(items, hint("esc", "chat"))
 	}
-	lines = append(lines, "  "+t.Muted.Render(footer))
-	return strings.Join(lines, "\n")
+	items = append(items, hint("enter", "launch"), hint(":cmd", "custom"), hint("ctrl+b", "dirs"), hint("tab", "focus"), hint("ctrl+r", "resume"), hint("f1/ctrl+g", "help"), hint("ctrl+c", "quit"))
+	if m.notice != "" {
+		return t.BadgeWarn.Render(styles.Truncate(m.notice, max(8, m.width-4)))
+	}
+	bar := " " + strings.Join(items, t.Muted.Render(" · "))
+	if lipgloss.Width(bar) > m.width {
+		return t.Muted.Render(styles.Truncate("f1/ctrl+g help · ctrl+b dirs · ctrl+n agents · ctrl+r sessions", m.width))
+	}
+	return bar
 }
 
 func (m Model) viewChat() string {
@@ -1246,7 +1661,6 @@ func (m Model) viewChat() string {
 		return m.viewLauncher()
 	}
 
-	// Header metadata (Crush style).
 	var meta []string
 	meta = append(meta, prettyDir(s.cwd))
 	if m.branch != "" {
@@ -1266,21 +1680,20 @@ func (m Model) viewChat() string {
 	meta = append(meta, toggle)
 	header := t.RenderHeader(m.width, strings.Join(meta, " • "))
 
-	// Multi-session tabs bar.
 	var tabs []string
 	for i, ss := range m.sessions {
 		icon := ""
 		switch ss.state {
 		case stateBusy:
-			icon = " ●"
+			icon = " " + m.spin.View()
 		case stateAsking:
 			icon = " ?"
 		case stateConnecting:
-			icon = " …"
+			icon = " " + m.spin.View()
 		case stateExited:
 			icon = " ×"
 		}
-		label := fmt.Sprintf("%d:%s%s", i+1, ss.title, icon)
+		label := fmt.Sprintf("%d:%s%s", i+1, styles.Truncate(ss.title, 18), icon)
 		if i == m.activeIdx {
 			tabs = append(tabs, t.TabActive.Render(label))
 		} else {
@@ -1289,75 +1702,87 @@ func (m Model) viewChat() string {
 	}
 	tabBar := strings.Join(tabs, " ")
 
-	// Main pane + optional Crush sidebar.
 	cw := m.chatWidth()
-	mainPane := lipgloss.NewStyle().Width(cw).Render(s.vp.View())
+	ch := m.chatHeight()
+	centerPane := lipgloss.NewStyle().Width(cw).Height(ch).Render(s.vp.View())
+	mainPane := centerPane
+	if dw := m.dirWidth(); dw > 0 {
+		mainPane = lipgloss.JoinHorizontal(lipgloss.Top, m.dirs.view(t, m.cwd, dw, ch), " ", mainPane)
+	}
 	if sw := m.sidebarWidth(); sw > 0 {
-		mainPane = lipgloss.JoinHorizontal(lipgloss.Top, mainPane, " ", m.viewSidebar(s, sw))
+		mainPane = lipgloss.JoinHorizontal(lipgloss.Top, mainPane, " ", m.viewSidebar(s, sw, ch))
 	}
 
-	// Optional completion popup right above prompt.
 	popup := m.viewCompletionPopup(cw)
 
-	// Crush prompt gutter (green '>' normal, purple '!' shell).
 	val := m.input.Value()
 	isShell := strings.HasPrefix(val, "!") || strings.HasPrefix(val, "$")
 	gutter := t.PromptNormalIcon.Render() + "\n" + t.PromptNormalDots.Render() + "\n" + t.PromptNormalDots.Render()
-	if isShell {
+	composer := t.ComposerBox
+	if m.dirs.focused {
+		composer = t.ComposerBlur
+	} else if isShell {
 		gutter = t.PromptShellIcon.Render() + "\n" + t.PromptShellDots.Render() + "\n" + t.PromptShellDots.Render()
+		composer = t.ComposerShl
 	}
-	promptRow := lipgloss.JoinHorizontal(lipgloss.Top, gutter, m.input.View())
+	m.input.SetWidth(max(16, m.width-10))
+	promptRow := composer.Width(max(24, m.width)).Render(lipgloss.JoinHorizontal(lipgloss.Top, gutter, m.input.View()))
 
-	// Footer status bar.
-	status := "idle"
+	var statusPill string
 	switch s.state {
 	case stateConnecting:
-		status = "connecting…"
+		statusPill = t.BadgePrimary.Render(m.spin.View() + " connecting")
 	case stateBusy:
-		status = "thinking… (esc cancel)"
+		statusPill = t.BadgePrimary.Render(m.spin.View() + " thinking · esc cancel")
 	case stateAsking:
-		status = "awaiting approval"
+		statusPill = t.BadgeWarn.Render("? approval")
 	case stateExited:
-		status = "exited"
+		statusPill = t.BadgeError.Render("× exited")
+	default:
+		statusPill = t.BadgeSuccess.Render("● idle")
 	}
-	footerLeft := t.Muted.Render(fmt.Sprintf("%s • %s", s.agent.Name, status))
-	footerRight := t.Muted.Render("ctrl+n new • ctrl+r sessions • f1 help")
+	footerLeft := statusPill + " " + t.Muted.Render(styles.Truncate(s.agent.Name, max(8, m.width/4)))
+	rightMax := max(8, m.width-lipgloss.Width(footerLeft)-2)
+	footerRight := t.Muted.Render(styles.Truncate("ctrl+b dirs · ctrl+n agents · ctrl+r sessions · f1/ctrl+g help", rightMax))
 	if m.notice != "" {
-		footerRight = t.BadgeWarn.Render(m.notice)
+		footerRight = t.BadgeWarn.Render(styles.Truncate(m.notice, max(4, rightMax-2)))
 	}
 	gap := max(1, m.width-lipgloss.Width(footerLeft)-lipgloss.Width(footerRight))
 	footer := footerLeft + strings.Repeat(" ", gap) + footerRight
 
-	sep := t.SectionLine.Render(strings.Repeat(styles.SectionRule, m.width))
 	parts := []string{header, tabBar, mainPane}
 	if popup != "" {
 		parts = append(parts, popup)
 	}
-	parts = append(parts, sep, promptRow, footer)
+	parts = append(parts, promptRow, footer)
 	return strings.Join(parts, "\n")
 }
 
-func (m Model) viewSidebar(s *session, width int) string {
+func (m Model) viewSidebar(s *session, width, height int) string {
 	t := m.theme
-	inner := width - 4
+	inner := max(8, width-4)
+	maxLines := max(2, height-2)
 	var lines []string
 	lines = append(lines, t.SectionTitle.Render("SESSION"))
-	lines = append(lines, t.Subtle.Render(s.agent.Name))
+	lines = append(lines, t.Subtle.Render(styles.Truncate(s.agent.Name, inner)))
 	if s.currentMode != "" {
-		lines = append(lines, t.Muted.Render("mode: "+s.currentMode))
+		lines = append(lines, t.Muted.Render(styles.Truncate("mode: "+s.currentMode, inner)))
 	}
 	if s.usageSize > 0 {
 		pct := float64(s.usageUsed) / float64(s.usageSize) * 100
-		lines = append(lines, t.Muted.Render(fmt.Sprintf("ctx: %.1fk / %.1fk (%.0f%%)", float64(s.usageUsed)/1000, float64(s.usageSize)/1000, pct)))
+		lines = append(lines, t.Muted.Render(styles.Truncate(fmt.Sprintf("ctx: %.1fk/%.1fk (%.0f%%)", float64(s.usageUsed)/1000, float64(s.usageSize)/1000, pct), inner)))
 	}
 	if s.usageCost != nil {
-		lines = append(lines, t.Muted.Render(fmt.Sprintf("cost: %.4f %s", s.usageCost.Amount, s.usageCost.Currency)))
+		lines = append(lines, t.Muted.Render(styles.Truncate(fmt.Sprintf("cost: %.4f %s", s.usageCost.Amount, s.usageCost.Currency), inner)))
 	}
 
-	if len(s.plan) > 0 {
+	if len(s.plan) > 0 && len(lines) < maxLines-2 {
 		lines = append(lines, "")
 		lines = append(lines, t.SectionTitle.Render("PLAN"))
 		for _, p := range s.plan {
+			if len(lines) >= maxLines {
+				break
+			}
 			var ic string
 			st := t.PlanPending
 			switch p.Status {
@@ -1370,39 +1795,44 @@ func (m Model) viewSidebar(s *session, width int) string {
 			default:
 				ic = t.Muted.Render(styles.TodoPending)
 			}
-			txt := p.Content
-			if len(txt) > inner-2 {
-				txt = txt[:max(1, inner-3)] + "…"
-			}
-			lines = append(lines, ic+" "+st.Render(txt))
+			lines = append(lines, ic+" "+st.Render(styles.Truncate(p.Content, max(4, inner-2))))
 		}
 	}
 
-	if len(s.terminals) > 0 {
+	if len(s.terminals) > 0 && len(lines) < maxLines-2 {
 		lines = append(lines, "")
 		lines = append(lines, t.SectionTitle.Render("TERMINALS"))
 		for id, desc := range s.terminals {
-			lines = append(lines, t.Muted.Render(id+": "+desc))
+			if len(lines) >= maxLines {
+				break
+			}
+			lines = append(lines, t.Muted.Render(styles.Truncate(id+": "+desc, inner)))
 		}
 	}
 
-	return t.SidebarBox.Width(width).Height(m.chatHeight()).Render(strings.Join(lines, "\n"))
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+	}
+	return t.SidebarBox.Width(width).Height(height).Render(strings.Join(lines, "\n"))
 }
 
 func (m Model) viewCompletionPopup(width int) string {
 	t := m.theme
 	if m.atActive && len(m.atMatches) > 0 {
+		boxW := min(width, 64)
 		var rows []string
 		for i, f := range m.atMatches {
+			label := styles.Truncate(f, max(8, boxW-6))
 			if i == m.atCursor {
-				rows = append(rows, t.Key.Render("▸ ")+lipgloss.NewStyle().Foreground(t.FgBase).Bold(true).Render(f))
+				rows = append(rows, t.Key.Render("▸ ")+lipgloss.NewStyle().Foreground(t.FgBase).Bold(true).Render(label))
 			} else {
-				rows = append(rows, "  "+t.Subtle.Render(f))
+				rows = append(rows, "  "+t.Subtle.Render(label))
 			}
 		}
-		return t.SidebarBox.Width(min(width, 64)).Render(strings.Join(rows, "\n"))
+		return t.SidebarBox.Width(boxW).Render(strings.Join(rows, "\n"))
 	}
 	if m.slActive && len(m.slMatches) > 0 {
+		boxW := min(width, 78)
 		var rows []string
 		limit := min(8, len(m.slMatches))
 		for i := 0; i < limit; i++ {
@@ -1411,14 +1841,14 @@ func (m Model) viewCompletionPopup(width int) string {
 			if c.hint != "" {
 				line += " " + c.hint
 			}
+			desc := styles.Truncate(c.desc, max(6, boxW-lipgloss.Width(line)-8))
 			if i == m.slCursor {
-				rows = append(rows, t.Key.Render("▸ ")+lipgloss.NewStyle().Foreground(t.FgBase).Bold(true).Render(line)+"  "+t.Muted.Render(c.desc))
+				rows = append(rows, t.Key.Render("▸ ")+lipgloss.NewStyle().Foreground(t.FgBase).Bold(true).Render(line)+"  "+t.Muted.Render(desc))
 			} else {
-				rows = append(rows, "  "+t.Subtle.Render(line)+"  "+t.Muted.Render(c.desc))
+				rows = append(rows, "  "+t.Subtle.Render(line)+"  "+t.Muted.Render(desc))
 			}
 		}
-		return t.SidebarBox.Width(min(width, 78)).Render(strings.Join(rows, "\n"))
+		return t.SidebarBox.Width(boxW).Render(strings.Join(rows, "\n"))
 	}
 	return ""
 }
-

@@ -65,7 +65,7 @@ func main() {
 				if a.Available() {
 					status = t.IconSuccess.Render("✓ ready")
 				}
-				fmt.Printf("  %-12s %-26s %-10s %s\n", a.ShortName, a.Name, status, t.Muted.Render(a.Command))
+				fmt.Printf("  %-12s %-26s %s  %s\n", a.ShortName, a.Name, status, t.Muted.Render(a.Command))
 			}
 		},
 	})
@@ -128,16 +128,21 @@ func resolveDir(args []string) (string, error) {
 }
 
 func runTUI(cwd string, initAgent *agents.Agent) error {
-	db, _ := store.Open("")
-	if db != nil {
+	var notice string
+	db, err := store.Open("")
+	if err != nil {
+		notice = "db disabled: " + err.Error()
+		db = nil
+	} else {
 		defer db.Close()
 	}
 	m := tui.New(tui.Options{
 		CWD:          cwd,
 		DB:           db,
 		InitialAgent: initAgent,
+		Notice:       notice,
 	})
 	p := tea.NewProgram(m)
-	_, err := p.Run()
+	_, err = p.Run()
 	return err
 }

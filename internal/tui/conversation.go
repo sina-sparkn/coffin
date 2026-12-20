@@ -5,7 +5,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 
 	"charm.land/glamour/v2"
 	"charm.land/lipgloss/v2"
@@ -56,10 +55,10 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 				if out, err := md.Render(text); err == nil {
 					b.rendered = strings.TrimSpace(out)
 				} else {
-					b.rendered = wrapText(text, width-2)
+					b.rendered = wrapText(text, max(12, width-2))
 				}
 			} else {
-				b.rendered = wrapText(text, width-2)
+				b.rendered = wrapText(text, max(12, width-2))
 			}
 			b.renderW = width
 			b.renderS = text
@@ -89,9 +88,7 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 		if out == "" {
 			return t.ShellBlock.Width(width).Render(badge)
 		}
-		if len(out) > 4000 {
-			out = out[:4000] + "\n… (truncated)"
-		}
+		out = truncateRunes(out, 4000, "\n… (truncated)")
 		return t.ShellBlock.Width(width).Render(badge + "\n" + t.Subtle.Render(out))
 
 	case blockError:
@@ -145,10 +142,7 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int) string {
 			parts = append(parts, t.ToolBody.Render(diff))
 		case "content":
 			if c.Content != nil && c.Content.Text != "" {
-				txt := strings.TrimSpace(c.Content.Text)
-				if len(txt) > 1200 {
-					txt = txt[:1200] + "\n… (truncated)"
-				}
+				txt := truncateRunes(strings.TrimSpace(c.Content.Text), 1200, "\n… (truncated)")
 				parts = append(parts, t.ToolBody.Render(txt))
 			}
 		case "terminal":
@@ -156,6 +150,14 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+func truncateRunes(s string, maxRunes int, suffix string) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + suffix
 }
 
 func newMarkdownRenderer(width int) *glamour.TermRenderer {
@@ -170,35 +172,81 @@ func newMarkdownRenderer(width int) *glamour.TermRenderer {
 	return r
 }
 
+// wrapText wraps paragraphs to width display cells while preserving leading
+// indentation, internal spaces, and hard-breaking overly long tokens.
 func wrapText(s string, width int) string {
 	if width <= 4 || s == "" {
 		return s
 	}
 	var out []string
 	for _, para := range strings.Split(s, "\n") {
-		if utf8.RuneCountInString(para) <= width {
+		if lipgloss.Width(para) <= width {
 			out = append(out, para)
 			continue
 		}
-		words := strings.Fields(para)
-		if len(words) == 0 {
-			out = append(out, "")
-			continue
-		}
-		line := words[0]
-		lineLen := utf8.RuneCountInString(line)
-		for _, w := range words[1:] {
-			wl := utf8.RuneCountInString(w)
-			if lineLen+1+wl > width {
-				out = append(out, line)
-				line = w
-				lineLen = wl
-			} else {
-				line += " " + w
-				lineLen += 1 + wl
+		var line strings.Builder
+		lineW := 0
+		runes := []rune(para)
+		i := 0
+		for i < len(runes) {
+			// Scan a whitespace run or a non-whitespace token.
+			isSpace := runes[i] == ' ' || runes[i] == '\t'
+			j := i
+			for j < len(runes) && (runes[j] == ' ' || runes[j] == '\t') == isSpace {
+				j++
 			}
+			tok := string(runes[i:j])
+			if isSpace {
+				tok = strings.ReplaceAll(tok, "\t", "    ")
+			}
+			tw := lipgloss.Width(tok)
+			if lineW == 0 {
+				if !isSpace && tw > width {
+					// Hard-break single long token (URL, path, hash).
+					for _, r := range tok {
+						rw := lipgloss.Width(string(r))
+						if lineW+rw > width && lineW > 0 {
+							out = append(out, line.String())
+							line.Reset()
+							lineW = 0
+						}
+						line.WriteRune(r)
+						lineW += rw
+					}
+				} else {
+					line.WriteString(tok)
+					lineW += tw
+				}
+			} else if lineW+tw <= width {
+				line.WriteString(tok)
+				lineW += tw
+			} else {
+				out = append(out, strings.TrimRight(line.String(), " "))
+				line.Reset()
+				lineW = 0
+				if !isSpace {
+					if tw > width {
+						for _, r := range tok {
+							rw := lipgloss.Width(string(r))
+							if lineW+rw > width && lineW > 0 {
+								out = append(out, line.String())
+								line.Reset()
+								lineW = 0
+							}
+							line.WriteRune(r)
+							lineW += rw
+						}
+					} else {
+						line.WriteString(tok)
+						lineW = tw
+					}
+				}
+			}
+			i = j
 		}
-		out = append(out, line)
+		if line.Len() > 0 {
+			out = append(out, line.String())
+		}
 	}
 	return strings.Join(out, "\n")
 }

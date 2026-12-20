@@ -84,6 +84,10 @@ func ResolveWithinRoot(root, p string) (string, error) {
 	return target, nil
 }
 
+// maxEmbeddedBytes caps individual @file attachments so accidental binary picks
+// cannot blow up memory or stall the JSON-RPC pipe.
+const maxEmbeddedBytes = 2 * 1024 * 1024
+
 // BuildPrompt turns raw prompt text into ACP ContentBlocks, embedding any
 // valid @path files inside projectRoot as text or base64 blob resources.
 func BuildPrompt(projectRoot, prompt string) []ContentBlock {
@@ -94,7 +98,7 @@ func BuildPrompt(projectRoot, prompt string) []ContentBlock {
 			continue
 		}
 		info, err := os.Stat(resolved)
-		if err != nil || info.IsDir() {
+		if err != nil || info.IsDir() || info.Size() > maxEmbeddedBytes {
 			continue
 		}
 		data, err := os.ReadFile(resolved)

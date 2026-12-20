@@ -201,25 +201,6 @@ type SessionUpdateParams struct {
 	Update    json.RawMessage `json:"update"`
 }
 
-type SessionUpdateEnvelope struct {
-	SessionUpdate     string             `json:"sessionUpdate"`
-	Content           *ContentBlock      `json:"content,omitempty"`
-	ToolCallID        string             `json:"toolCallId,omitempty"`
-	Title             *string            `json:"title,omitempty"`
-	Kind              *string            `json:"kind,omitempty"`
-	Status            *string            `json:"status,omitempty"`
-	ContentList       []ToolCallContent  `json:"content_list,omitempty"` // unused; decoded manually when array
-	Locations         []ToolCallLocation `json:"locations,omitempty"`
-	RawInput          map[string]any     `json:"rawInput,omitempty"`
-	RawOutput         map[string]any     `json:"rawOutput,omitempty"`
-	Entries           []PlanEntry        `json:"entries,omitempty"`
-	AvailableCommands []AvailableCommand `json:"availableCommands,omitempty"`
-	CurrentModeID     string             `json:"currentModeId,omitempty"`
-	Used              int                `json:"used,omitempty"`
-	Size              int                `json:"size,omitempty"`
-	Cost              *Cost              `json:"cost,omitempty"`
-}
-
 type PermissionOption struct {
 	OptionID string `json:"optionId"`
 	Name     string `json:"name"`

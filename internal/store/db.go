@@ -174,6 +174,7 @@ func LoadHistory(projectRoot, kind string) *History {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
 		var entry struct {
 			Text string `json:"text"`

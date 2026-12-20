@@ -24,6 +24,7 @@ const (
 	Version           = "0.1.0"
 	maxLineBytes      = 10 * 1024 * 1024 // matches Toad's 10 MiB stdout limit
 	defaultTermMaxBuf = 256 * 1024
+	maxStderrBuf      = 64 * 1024
 )
 
 // EventKind identifies an asynchronous notification emitted by Client.
@@ -81,16 +82,18 @@ type Client struct {
 	Capabilities AgentCapabilities
 	Modes        *SessionModeState
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	stderr io.ReadCloser
+	ctx       context.Context
+	cancel    context.CancelFunc
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	stderr    io.ReadCloser
+	stderrBuf *cappedBuffer
+	stderrDone chan struct{}
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
-	pending sync.Map // id string -> chan rpcMessage
+	pending sync.Map // normalized id string -> chan rpcMessage
 	logMu   sync.Mutex
 	logFile *os.File
 
@@ -101,19 +104,20 @@ type Client struct {
 	termSeq   int
 	terminals map[string]*managedTerminal
 
-	done     chan struct{}
+	stopCh   chan struct{}
 	stopOnce sync.Once
+	done     chan struct{}
+	doneOnce sync.Once
 }
 
 type managedTerminal struct {
-	id        string
-	cmd       *exec.Cmd
-	buf       *cappedBuffer
-	done      chan struct{}
-	exitCode  *int
-	signal    *string
-	cancelled bool
-	mu        sync.Mutex
+	id       string
+	cmd      *exec.Cmd
+	buf      *cappedBuffer
+	done     chan struct{}
+	exitCode *int
+	signal   *string
+	mu       sync.Mutex
 }
 
 type cappedBuffer struct {
@@ -149,11 +153,13 @@ func NewClient(projectRoot, agentName, command, resumeSessionID string) *Client 
 		AgentName:   agentName,
 		Command:     command,
 		SessionID:   resumeSessionID,
-		Events:      make(chan Event, 256),
+		Events:      make(chan Event, 512),
 		ctx:         ctx,
 		cancel:      cancel,
+		stderrBuf:   &cappedBuffer{limit: maxStderrBuf},
 		toolCalls:   make(map[string]ToolCall),
 		terminals:   make(map[string]*managedTerminal),
+		stopCh:      make(chan struct{}),
 		done:        make(chan struct{}),
 	}
 }
@@ -166,13 +172,15 @@ func NewPipeClient(projectRoot, agentName string, stdout io.ReadCloser, stdin io
 	return c
 }
 
-// Start spawns the subprocess, starts the reader loop, and performs initialize
-// plus session/new (or session/load).
+// Start spawns the subprocess, starts the stderr drainer and reader loop, and
+// performs initialize plus session/new (or session/load).
 func (c *Client) Start() error {
 	if c.stdin == nil || c.stdout == nil {
 		if err := c.openLog(); err != nil {
 			// Logging failure must not block running an agent.
+			c.logMu.Lock()
 			c.logFile = nil
+			c.logMu.Unlock()
 		}
 		shellBin, shellFlag := "sh", "-c"
 		if runtime.GOOS == "windows" {
@@ -181,6 +189,7 @@ func (c *Client) Start() error {
 		cmd := exec.CommandContext(c.ctx, shellBin, shellFlag, c.Command)
 		cmd.Dir = c.ProjectRoot
 		cmd.Env = append(os.Environ(), "COFFIN_CWD="+c.ProjectRoot)
+		setProcessGroup(cmd)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return err
@@ -200,6 +209,12 @@ func (c *Client) Start() error {
 		c.stdin = stdin
 		c.stdout = stdout
 		c.stderr = stderr
+		c.stderrDone = make(chan struct{})
+		// Continuously drain stderr so verbose agents (e.g. agy acp) never deadlock on a full pipe.
+		go func() {
+			defer close(c.stderrDone)
+			_, _ = io.Copy(c.stderrBuf, stderr)
+		}()
 	}
 
 	go c.readLoop()
@@ -234,22 +249,25 @@ func (c *Client) openLog() error {
 	if err != nil {
 		return err
 	}
+	c.logMu.Lock()
 	c.logFile = f
+	c.logMu.Unlock()
 	return nil
 }
 
 func (c *Client) logLine(prefix, body string) {
+	c.logMu.Lock()
+	defer c.logMu.Unlock()
 	if c.logFile == nil {
 		return
 	}
-	c.logMu.Lock()
-	defer c.logMu.Unlock()
 	_, _ = fmt.Fprintf(c.logFile, "%s %s\n", prefix, strings.TrimSpace(body))
 }
 
 func (c *Client) emit(ev Event) {
 	select {
 	case c.Events <- ev:
+	case <-c.stopCh:
 	case <-c.done:
 	}
 }
@@ -265,7 +283,9 @@ func (c *Client) handshake() {
 		ClientInfo: Implementation{Name: "coffin", Title: "Coffin", Version: Version},
 	}, &initResp)
 	if err != nil {
-		c.emit(Event{Kind: EventError, Err: fmt.Errorf("initialize failed: %w", err)})
+		if !isStopped(c.stopCh) {
+			c.emit(Event{Kind: EventError, Err: fmt.Errorf("initialize failed: %w", err)})
+		}
 		return
 	}
 	c.Capabilities = initResp.AgentCapabilities
@@ -277,7 +297,13 @@ func (c *Client) handshake() {
 			MCPServers: []McpServer{},
 		}, &resp)
 		if err != nil {
-			c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/new failed: %w", err)})
+			if !isStopped(c.stopCh) {
+				hint := ""
+				if strings.Contains(strings.ToLower(err.Error()), "auth") || strings.Contains(strings.ToLower(err.Error()), "login") {
+					hint = " (run the agent's login command first)"
+				}
+				c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/new failed: %w%s", err, hint)})
+			}
 			return
 		}
 		c.SessionID = resp.SessionID
@@ -294,7 +320,9 @@ func (c *Client) handshake() {
 			SessionID:  c.SessionID,
 		}, &resp)
 		if err != nil {
-			c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/load failed: %w", err)})
+			if !isStopped(c.stopCh) {
+				c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/load failed: %w", err)})
+			}
 			return
 		}
 		c.Modes = resp.Modes
@@ -305,26 +333,40 @@ func (c *Client) handshake() {
 	c.emit(Event{Kind: EventReady, SessionID: c.SessionID})
 }
 
+func isStopped(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) readLoop() {
 	defer func() {
 		c.failPending(errors.New("agent connection closed"))
 		var exitErr error
 		if c.cmd != nil {
-			var stderrText string
-			if c.stderr != nil {
-				b, _ := io.ReadAll(io.LimitReader(c.stderr, 8192))
-				stderrText = strings.TrimSpace(string(b))
+			waitErr := c.cmd.Wait()
+			if c.stderrDone != nil {
+				select {
+				case <-c.stderrDone:
+				case <-time.After(500 * time.Millisecond):
+				}
 			}
-			if err := c.cmd.Wait(); err != nil {
+			stderrText, _ := c.stderrBuf.snapshot()
+			stderrText = strings.TrimSpace(lastLines(stderrText, 8))
+			if waitErr != nil && !isStopped(c.stopCh) {
 				if stderrText != "" {
-					exitErr = fmt.Errorf("%w: %s", err, stderrText)
+					exitErr = fmt.Errorf("%w: %s", waitErr, stderrText)
 				} else {
-					exitErr = err
+					exitErr = waitErr
 				}
 			}
 		}
+		// Emit exit before closing done; stopCh unblocks immediately if caller stopped us.
 		c.emit(Event{Kind: EventExit, Err: exitErr})
-		c.stopOnce.Do(func() { close(c.done) })
+		c.doneOnce.Do(func() { close(c.done) })
 	}()
 
 	reader := bufio.NewReaderSize(c.stdout, 64*1024)
@@ -339,7 +381,6 @@ func (c *Client) readLoop() {
 		}
 		c.logLine("[agent]", string(trimmed))
 
-		// Handle batch or single JSON-RPC message.
 		if trimmed[0] == '[' {
 			var batch []rpcMessage
 			if err := json.Unmarshal(trimmed, &batch); err != nil {
@@ -358,6 +399,14 @@ func (c *Client) readLoop() {
 		}
 		c.routeMessage(msg)
 	}
+}
+
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) <= n {
+		return s
+	}
+	return strings.Join(lines[len(lines)-n:], "\n")
 }
 
 func readLineLimit(r *bufio.Reader, limit int) ([]byte, error) {
@@ -380,17 +429,29 @@ func readLineLimit(r *bufio.Reader, limit int) ([]byte, error) {
 	}
 }
 
+func normalizeID(raw json.RawMessage) string {
+	return string(bytes.TrimSpace(raw))
+}
+
 func (c *Client) routeMessage(msg rpcMessage) {
 	if msg.Method == "" && (len(msg.Result) > 0 || msg.Error != nil) {
-		key := string(msg.ID)
+		key := normalizeID(msg.ID)
 		if ch, ok := c.pending.LoadAndDelete(key); ok {
 			ch.(chan rpcMessage) <- msg
 		}
 		return
 	}
-	if msg.Method != "" {
-		go c.handleIncoming(msg)
+	if msg.Method == "" {
+		return
 	}
+	// Preserve exact wire ordering for session/update notifications.
+	if msg.Method == "session/update" {
+		c.handleIncoming(msg)
+		return
+	}
+	// Blocking RPC requests (permission prompts, fs/*, terminal/*) run concurrently
+	// so they never stall the reader loop.
+	go c.handleIncoming(msg)
 }
 
 func (c *Client) failPending(err error) {
@@ -437,13 +498,16 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		if resp.Error != nil {
 			return resp.Error
 		}
-		if out != nil && len(resp.Result) > 0 {
+		if out != nil && len(resp.Result) > 0 && !bytes.Equal(bytes.TrimSpace(resp.Result), []byte("null")) {
 			return json.Unmarshal(resp.Result, out)
 		}
 		return nil
 	case <-ctx.Done():
 		c.pending.Delete(id)
 		return ctx.Err()
+	case <-c.stopCh:
+		c.pending.Delete(id)
+		return errors.New("agent stopped")
 	case <-c.done:
 		c.pending.Delete(id)
 		return errors.New("agent exited")
@@ -485,36 +549,59 @@ func (c *Client) SetMode(ctx context.Context, modeID string) error {
 	}, nil)
 }
 
-// Stop terminates the agent subprocess and any active managed terminals.
+// Stop terminates the agent subprocess tree and any active managed terminals.
 func (c *Client) Stop() {
+	c.stopOnce.Do(func() { close(c.stopCh) })
 	c.cancel()
+
 	c.termMu.Lock()
 	for _, t := range c.terminals {
-		t.mu.Lock()
-		t.cancelled = true
-		if t.cmd.Process != nil {
-			_ = t.cmd.Process.Kill()
-		}
-		t.mu.Unlock()
+		killProcessGroup(t.cmd)
 	}
 	c.termMu.Unlock()
+
+	c.writeMu.Lock()
 	if c.stdin != nil {
 		_ = c.stdin.Close()
+		c.stdin = nil
 	}
-	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Signal(syscall.SIGTERM)
+	c.writeMu.Unlock()
+
+	if c.cmd != nil {
+		killProcessGroup(c.cmd)
 	}
+
+	c.logMu.Lock()
 	if c.logFile != nil {
-		c.logMu.Lock()
 		_ = c.logFile.Close()
 		c.logFile = nil
-		c.logMu.Unlock()
 	}
+	c.logMu.Unlock()
+}
+
+func setProcessGroup(cmd *exec.Cmd) {
+	if runtime.GOOS != "windows" {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+}
+
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if runtime.GOOS != "windows" {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		time.AfterFunc(1500*time.Millisecond, func() {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		})
+		return
+	}
+	_ = cmd.Process.Kill()
 }
 
 func (c *Client) reply(id json.RawMessage, result any, rpcErr *RPCError) {
 	if len(id) == 0 {
-		return // notification
+		return
 	}
 	msg := rpcMessage{JSONRPC: "2.0", ID: id}
 	if rpcErr != nil {
@@ -553,7 +640,7 @@ func (c *Client) handleIncoming(msg rpcMessage) {
 		replyCh := make(chan RequestPermissionOutcome, 1)
 		c.emit(Event{
 			Kind:      EventPermission,
-			PermID:    string(msg.ID),
+			PermID:    normalizeID(msg.ID),
 			PermOpts:  params.Options,
 			ToolCall:  tc,
 			PermReply: replyCh,
@@ -561,6 +648,8 @@ func (c *Client) handleIncoming(msg rpcMessage) {
 		select {
 		case outcome := <-replyCh:
 			c.reply(msg.ID, RequestPermissionResponse{Outcome: outcome}, nil)
+		case <-c.stopCh:
+			c.reply(msg.ID, RequestPermissionResponse{Outcome: RequestPermissionOutcome{Outcome: "cancelled"}}, nil)
 		case <-c.ctx.Done():
 			c.reply(msg.ID, RequestPermissionResponse{Outcome: RequestPermissionOutcome{Outcome: "cancelled"}}, nil)
 		}
@@ -758,16 +847,16 @@ func (c *Client) mergeToolCall(in ToolCall) ToolCall {
 	if in.Status != "" {
 		cur.Status = in.Status
 	}
-	if in.Content != nil {
+	if len(in.Content) > 0 {
 		cur.Content = in.Content
 	}
-	if in.Locations != nil {
+	if len(in.Locations) > 0 {
 		cur.Locations = in.Locations
 	}
-	if in.RawInput != nil {
+	if len(in.RawInput) > 0 {
 		cur.RawInput = in.RawInput
 	}
-	if in.RawOutput != nil {
+	if len(in.RawOutput) > 0 {
 		cur.RawOutput = in.RawOutput
 	}
 	c.toolCalls[in.ToolCallID] = cur
@@ -830,6 +919,7 @@ func (c *Client) terminalCreate(p TerminalCreateParams) (string, error) {
 	}
 	cmd := exec.CommandContext(c.ctx, p.Command, p.Args...)
 	cmd.Dir = cwd
+	setProcessGroup(cmd)
 	env := os.Environ()
 	for _, ev := range p.Env {
 		env = append(env, ev.Name+"="+ev.Value)
@@ -902,12 +992,7 @@ func (c *Client) terminalKill(id string) {
 	if err != nil {
 		return
 	}
-	t.mu.Lock()
-	t.cancelled = true
-	if t.cmd.Process != nil {
-		_ = t.cmd.Process.Kill()
-	}
-	t.mu.Unlock()
+	killProcessGroup(t.cmd)
 }
 
 func (c *Client) terminalWait(id string) (TerminalExitStatus, error) {
@@ -917,6 +1002,8 @@ func (c *Client) terminalWait(id string) (TerminalExitStatus, error) {
 	}
 	select {
 	case <-t.done:
+	case <-c.stopCh:
+		return TerminalExitStatus{}, errors.New("agent stopped")
 	case <-c.ctx.Done():
 		return TerminalExitStatus{}, c.ctx.Err()
 	}
