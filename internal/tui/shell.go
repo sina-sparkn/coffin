@@ -43,7 +43,7 @@ func (b *shellBuffer) snapshot() (string, bool) {
 	return string(b.data), b.truncated
 }
 
-func runShellCmd(ctx context.Context, sessionID, blockIdx int, runID int, cwd, command string, timeout time.Duration, maxBytes int) tea.Cmd {
+func runShellCmd(ctx context.Context, sessionID int, blockID uint64, runID int, cwd, command string, timeout time.Duration, maxBytes int) tea.Cmd {
 	return func() tea.Msg {
 		if timeout <= 0 {
 			timeout = defaultShellTimeout
@@ -69,18 +69,21 @@ func runShellCmd(ctx context.Context, sessionID, blockIdx int, runID int, cwd, c
 		if err := cmd.Start(); err != nil {
 			return shellDoneMsg{
 				sessionID: sessionID,
-				blockIdx:  blockIdx,
+				blockID:   blockID,
 				runID:     runID,
 				output:    err.Error(),
 				exitCode:  -1,
 			}
 		}
 
+		handle := attachShellHandle(cmd)
+		defer handle.close()
+
 		done := make(chan struct{})
 		go func() {
 			select {
 			case <-runCtx.Done():
-				killShellProcessGroup(cmd, done)
+				handle.kill(cmd, done)
 			case <-done:
 			}
 		}()
@@ -102,7 +105,7 @@ func runShellCmd(ctx context.Context, sessionID, blockIdx int, runID int, cwd, c
 		}
 		return shellDoneMsg{
 			sessionID: sessionID,
-			blockIdx:  blockIdx,
+			blockID:   blockID,
 			runID:     runID,
 			output:    out,
 			exitCode:  code,

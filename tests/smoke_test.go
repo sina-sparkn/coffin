@@ -76,7 +76,7 @@ func TestCLISmoke(t *testing.T) {
 		if err != nil {
 			t.Fatalf("coffin doctor failed: %v\n%s", err, out)
 		}
-		for _, want := range []string{"COFFIN", "Doctor", "ACP protocol", "logs:", "writable", "terminal:", "TERM=", "COLORTERM=", "database:", "metadata only", "loadSession", "agents:"} {
+		for _, want := range []string{"COFFIN", "Doctor", "ACP protocol", "runtime:", "tty(in/out)=", "logs:", "writable", "terminal:", "TERM=", "COLORTERM=", "database:", "schema ok", "metadata only", "loadSession", "agents:"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("doctor output missing %q:\n%s", want, out)
 			}

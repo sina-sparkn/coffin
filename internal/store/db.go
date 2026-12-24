@@ -8,9 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -86,24 +89,38 @@ CREATE TABLE IF NOT EXISTS sessions (
 	created_at TEXT NOT NULL,
 	last_used TEXT NOT NULL
 );`
-	if _, err := conn.Exec(schema); err != nil {
+	// Wrap schema creation and migrations in a transaction so interrupted or
+	// failing migrations never leave the database in a partial state.
+	tx, err := conn.Begin()
+	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	// Forward-compatible migration for archived column.
-	if err := migrateSessions(conn); err != nil {
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(schema); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := migrateSessions(tx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	return &DB{conn: conn}, nil
 }
 
-func migrateSessions(conn *sql.DB) error {
-	rows, err := conn.Query(`PRAGMA table_info(sessions)`)
+func sessionsHasColumn(q interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}, want string) (bool, error) {
+	rows, err := q.Query(`PRAGMA table_info(sessions)`)
 	if err != nil {
-		return err
+		return false, err
 	}
-	hasArchived := false
+	found := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -112,22 +129,46 @@ func migrateSessions(conn *sql.DB) error {
 		var pk int
 		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
 			_ = rows.Close()
-			return err
+			return false, err
 		}
-		if name == "archived" {
-			hasArchived = true
+		if name == want {
+			found = true
 		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return err
+		return false, err
 	}
 	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	return found, nil
+}
+
+func migrateSessions(tx *sql.Tx) error {
+	hasArchived, err := sessionsHasColumn(tx, "archived")
+	if err != nil {
 		return err
 	}
 	if !hasArchived {
-		_, err = conn.Exec(`ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`)
+		if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckHealth verifies database connectivity and migrated schema readiness.
+func (d *DB) CheckHealth() error {
+	if err := d.Ping(); err != nil {
 		return err
+	}
+	ok, err := sessionsHasColumn(d.conn, "archived")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("sessions table missing required archived column")
 	}
 	return nil
 }
@@ -235,7 +276,11 @@ func (d *DB) SearchSessions(query string, includeArchived bool, limit int) ([]Se
 			return nil, err
 		}
 		var m sessionMeta
-		_ = json.Unmarshal([]byte(metaJSON), &m)
+		if strings.TrimSpace(metaJSON) != "" {
+			if err := json.Unmarshal([]byte(metaJSON), &m); err != nil {
+				return nil, fmt.Errorf("decode metadata for session %d: %w", s.ID, err)
+			}
+		}
 		s.CWD = m.CWD
 		s.Command = m.Command
 		s.Archived = archived != 0
@@ -264,6 +309,7 @@ func (d *DB) LatestSession(cwd string) (*Session, error) {
 
 // History persists prompt/shell entries per project as JSONL.
 type History struct {
+	mu      sync.Mutex
 	path    string
 	items   []string
 	lastErr error
@@ -297,19 +343,34 @@ func LoadHistory(projectRoot, kind string) *History {
 		}
 		return h
 	}
-	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	malformed := 0
 	for sc.Scan() {
+		raw := strings.TrimSpace(sc.Text())
+		if raw == "" {
+			continue
+		}
 		var entry struct {
 			Text string `json:"text"`
 		}
-		if json.Unmarshal(sc.Bytes(), &entry) == nil && entry.Text != "" {
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			malformed++
+			continue
+		}
+		if entry.Text != "" {
 			h.items = append(h.items, entry.Text)
 		}
 	}
-	if err := sc.Err(); err != nil {
-		h.lastErr = err
+	scanErr := sc.Err()
+	closeErr := f.Close()
+	switch {
+	case scanErr != nil:
+		h.lastErr = scanErr
+	case closeErr != nil:
+		h.lastErr = closeErr
+	case malformed > 0:
+		h.lastErr = fmt.Errorf("%d malformed history line(s) skipped in %s", malformed, readPath)
 	}
 	return h
 }
@@ -319,10 +380,20 @@ func (h *History) Append(text string) error {
 	if text == "" {
 		return nil
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if len(h.items) > 0 && h.items[len(h.items)-1] == text {
 		return nil
 	}
-	h.items = append(h.items, text)
+	b, err := json.Marshal(struct {
+		Text string `json:"text"`
+		At   string `json:"at"`
+	}{Text: text, At: time.Now().UTC().Format(time.RFC3339)})
+	if err != nil {
+		h.lastErr = err
+		return err
+	}
+	payload := append(b, '\n')
 	if err := os.MkdirAll(filepath.Dir(h.path), 0o700); err != nil {
 		h.lastErr = err
 		return err
@@ -332,16 +403,11 @@ func (h *History) Append(text string) error {
 		h.lastErr = err
 		return err
 	}
-	b, err := json.Marshal(struct {
-		Text string `json:"text"`
-		At   string `json:"at"`
-	}{Text: text, At: time.Now().UTC().Format(time.RFC3339)})
-	if err != nil {
-		_ = f.Close()
-		h.lastErr = err
-		return err
+	n, err := f.Write(payload)
+	if err == nil && n != len(payload) {
+		err = io.ErrShortWrite
 	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	if err != nil {
 		_ = f.Close()
 		h.lastErr = err
 		return err
@@ -350,6 +416,9 @@ func (h *History) Append(text string) error {
 		h.lastErr = err
 		return err
 	}
+	// Only update in-memory history after the disk write succeeds so failed
+	// entries are never masked by duplicate detection on retry.
+	h.items = append(h.items, text)
 	h.lastErr = nil
 	return nil
 }
@@ -359,7 +428,19 @@ func (h *History) Err() error {
 	if h == nil {
 		return nil
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return h.lastErr
 }
 
-func (h *History) Items() []string { return h.items }
+// Items returns a copy of the loaded history entries.
+func (h *History) Items() []string {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, len(h.items))
+	copy(out, h.items)
+	return out
+}

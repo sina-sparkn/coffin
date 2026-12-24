@@ -252,3 +252,69 @@ func TestRapidSessionSwitching(t *testing.T) {
 		t.Fatalf("expected final activeIdx=0, got %d", m.activeIdx)
 	}
 }
+
+func TestOverlaysAndStatesFitAllSizes(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	sizes := []struct{ w, h int }{
+		{80, 24},
+		{100, 30},
+		{120, 40},
+		{160, 50},
+	}
+	for _, sz := range sizes {
+		m := New(Options{CWD: root})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		m = next.(Model)
+		s := makeTestSession(1, "States", "Claude Code", root, stateIdle, sz.w, sz.h)
+		m.sessions = []*session{s}
+		m.mode = modeChat
+		m.resizeViewports()
+
+		// Empty state.
+		assertFitsTerminal(t, fmt.Sprintf("empty %dx%d", sz.w, sz.h), m.View().Content, sz.w, sz.h)
+
+		// Loading state.
+		s.state = stateBusy
+		s.busySince = time.Now().Add(-3 * time.Second)
+		m.refreshViewport(s)
+		assertFitsTerminal(t, fmt.Sprintf("loading %dx%d", sz.w, sz.h), m.View().Content, sz.w, sz.h)
+
+		// Error state.
+		s.state = stateIdle
+		s.appendBlock(&block{kind: blockError, text: strings.Repeat("fatal connection error details ", 12)})
+		m.refreshViewport(s)
+		assertFitsTerminal(t, fmt.Sprintf("error %dx%d", sz.w, sz.h), m.View().Content, sz.w, sz.h)
+
+		// Command palette overlay.
+		m.openPalette()
+		assertFitsTerminal(t, fmt.Sprintf("palette %dx%d", sz.w, sz.h), m.View().Content, sz.w, sz.h)
+
+		// Diagnostics overlay.
+		m.overlay = overlayDoctor
+		assertFitsTerminal(t, fmt.Sprintf("doctor %dx%d", sz.w, sz.h), m.View().Content, sz.w, sz.h)
+	}
+}
+
+func TestResizeWhileTypingPreservesInput(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	m := New(Options{CWD: root})
+	s := makeTestSession(1, "Resize", "Claude Code", root, stateIdle, 120, 40)
+	m.sessions = []*session{s}
+	m.mode = modeChat
+
+	m.input.SetValue("line one\nline two\nline three\nline four")
+	m.syncComposerHeight()
+	for _, sz := range []struct{ w, h int }{{120, 40}, {80, 24}, {160, 50}, {100, 30}} {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		m = next.(Model)
+		if m.input.Value() != "line one\nline two\nline three\nline four" {
+			t.Fatalf("resize %dx%d mutated composer text: %q", sz.w, sz.h, m.input.Value())
+		}
+		if m.chatHeight() < 4 {
+			t.Fatalf("resize %dx%d produced invalid chatHeight %d", sz.w, sz.h, m.chatHeight())
+		}
+		assertFitsTerminal(t, fmt.Sprintf("resize-typing %dx%d", sz.w, sz.h), m.View().Content, sz.w, sz.h)
+	}
+}

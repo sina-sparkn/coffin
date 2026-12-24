@@ -57,6 +57,7 @@ type session struct {
 	cwd          string
 	state        sessState
 	blocks       []*block
+	nextBlockID  uint64
 	toolIndex    map[string]int
 	plan         []acp.PlanEntry
 	commands     []acp.AvailableCommand
@@ -95,7 +96,7 @@ type modeSetMsg struct {
 }
 type shellDoneMsg struct {
 	sessionID int
-	blockIdx  int
+	blockID   uint64
 	runID     int
 	output    string
 	exitCode  int

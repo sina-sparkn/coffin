@@ -105,8 +105,15 @@ func main() {
 			t := styles.Default()
 			fmt.Println(t.Gradient(styles.BrandMark+" COFFIN") + " " + t.Muted.Render("Doctor"))
 			fmt.Printf("  version:   coffin %s (ACP protocol v%d)\n", acp.Version, acp.ProtocolVersion)
-			fmt.Printf("  platform:  %s/%s\n", runtime.GOOS, runtime.GOARCH)
-			fmt.Printf("  state dir: %s\n", store.StateDir())
+			fmt.Printf("  runtime:   %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+			stateDir := store.StateDir()
+			if info, err := os.Stat(stateDir); err == nil {
+				fmt.Printf("  state dir: %s (%s)\n", stateDir, info.Mode().Perm())
+			} else if os.IsNotExist(err) {
+				fmt.Printf("  state dir: %s (not created yet)\n", stateDir)
+			} else {
+				fmt.Printf("  state dir: %s (%v)\n", t.IconError.Render(stateDir), err)
+			}
 
 			logStatus, logTarget, logErr := acp.CheckLogWritable()
 			switch logStatus {
@@ -127,17 +134,23 @@ func main() {
 				colorTerm = "(unset)"
 			}
 			noColor := os.Getenv("NO_COLOR") != ""
-			fmt.Printf("  terminal:  TERM=%s COLORTERM=%s NO_COLOR=%v\n", termEnv, colorTerm, noColor)
+			stdinTTY := isCharDevice(os.Stdin)
+			stdoutTTY := isCharDevice(os.Stdout)
+			fmt.Printf("  terminal:  TERM=%s COLORTERM=%s NO_COLOR=%v tty(in/out)=%v/%v\n", termEnv, colorTerm, noColor, stdinTTY, stdoutTTY)
 
 			if db, err := store.Open(""); err != nil {
 				fmt.Printf("  database:  %s (%v)\n", t.IconError.Render("error"), err)
 			} else {
+				herr := db.CheckHealth()
 				list, lerr := db.ListSessions(100)
 				_ = db.Close()
-				if lerr != nil {
+				switch {
+				case herr != nil:
+					fmt.Printf("  database:  %s (migration check failed: %v)\n", t.IconError.Render("error"), herr)
+				case lerr != nil:
 					fmt.Printf("  database:  %s (%v)\n", t.IconError.Render("error"), lerr)
-				} else {
-					fmt.Printf("  database:  %s (%d active sessions)\n", t.IconSuccess.Render("ok"), len(list))
+				default:
+					fmt.Printf("  database:  %s (%d active sessions, schema ok)\n", t.IconSuccess.Render("ok"), len(list))
 				}
 			}
 			fmt.Printf("  sessions:  %s\n", t.Muted.Render("metadata only; transcript restore requires agent ACP loadSession"))
@@ -181,6 +194,17 @@ func main() {
 	if err := root.Execute(); err != nil {
 		os.Exit(1)
 	}
+}
+
+func isCharDevice(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func resolveDir(args []string) (string, error) {

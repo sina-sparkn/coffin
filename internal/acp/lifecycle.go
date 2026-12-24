@@ -87,7 +87,8 @@ func LogDir() string {
 	return filepath.Join(base, "coffin", "logs")
 }
 
-// CheckLogWritable verifies whether ACP wire logging is enabled and writable.
+// CheckLogWritable non-destructively verifies whether the configured ACP wire
+// log destination (file or directory) is usable and writable.
 func CheckLogWritable() (status string, target string, err error) {
 	envPath := strings.TrimSpace(os.Getenv("COFFIN_LOG"))
 	switch strings.ToLower(envPath) {
@@ -98,28 +99,63 @@ func CheckLogWritable() (status string, target string, err error) {
 	target = dir
 	if envPath != "" {
 		target = envPath
+		info, statErr := os.Stat(envPath)
+		if statErr == nil {
+			if info.IsDir() {
+				return "error", target, errors.New("configured COFFIN_LOG path is a directory, expected a file")
+			}
+			// Existing file: verify append/write access without truncating or writing bytes.
+			f, openErr := os.OpenFile(envPath, os.O_WRONLY|os.O_APPEND, 0)
+			if openErr != nil {
+				return "error", target, openErr
+			}
+			if closeErr := f.Close(); closeErr != nil {
+				return "error", target, closeErr
+			}
+			return "writable", target, nil
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return "error", target, statErr
+		}
 		dir = filepath.Dir(envPath)
 	}
 	if dir == "" {
 		return "error", target, errors.New("unable to determine log directory")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "error", target, err
+
+	// Non-destructively inspect dir or its nearest existing ancestor without
+	// leaving newly created directories behind during diagnostics.
+	checkDir := dir
+	for {
+		info, statErr := os.Stat(checkDir)
+		if statErr == nil {
+			if !info.IsDir() {
+				return "error", target, fmt.Errorf("parent path %q is not a directory", checkDir)
+			}
+			f, probeErr := os.CreateTemp(checkDir, ".coffin-log-probe-*")
+			if probeErr != nil {
+				return "error", target, probeErr
+			}
+			name := f.Name()
+			closeErr := f.Close()
+			removeErr := os.Remove(name)
+			if closeErr != nil {
+				return "error", target, closeErr
+			}
+			if removeErr != nil {
+				return "error", target, removeErr
+			}
+			return "writable", target, nil
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return "error", target, statErr
+		}
+		parent := filepath.Dir(checkDir)
+		if parent == checkDir {
+			return "error", target, statErr
+		}
+		checkDir = parent
 	}
-	f, err := os.CreateTemp(dir, ".coffin-log-probe-*")
-	if err != nil {
-		return "error", target, err
-	}
-	name := f.Name()
-	closeErr := f.Close()
-	removeErr := os.Remove(name)
-	if closeErr != nil {
-		return "error", target, closeErr
-	}
-	if removeErr != nil {
-		return "error", target, removeErr
-	}
-	return "writable", target, nil
 }
 
 func (c *Client) openLog() error {

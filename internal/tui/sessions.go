@@ -88,14 +88,21 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		s.state = stateIdle
 		s.busySince = time.Time{}
 		m.resizeViewports()
-		s.blocks = append(s.blocks, &block{kind: blockSystem, text: fmt.Sprintf("Ready • session %s", ev.SessionID)})
+		s.appendBlock(&block{kind: blockSystem, text: fmt.Sprintf("Ready • session %s", ev.SessionID)})
 		if m.db != nil && s.client.Capabilities.LoadSession && s.sessionPK == 0 {
-			if pk, err := m.db.CreateSession(s.title, s.agent.Name, s.agent.Identity, ev.SessionID, s.cwd, s.agent.Command); err == nil {
+			pk, err := m.db.CreateSession(s.title, s.agent.Name, s.agent.Identity, ev.SessionID, s.cwd, s.agent.Command)
+			if err != nil {
+				m.notice = "session save failed: " + err.Error()
+				m.noticeKind = styles.BadgeKindWarn
+			} else {
 				s.sessionPK = pk
 				m.refreshLastSession()
 			}
 		} else if m.db != nil && s.sessionPK != 0 {
-			_ = m.db.TouchSession(s.sessionPK, false)
+			if err := m.db.TouchSession(s.sessionPK, false); err != nil {
+				m.notice = "session update failed: " + err.Error()
+				m.noticeKind = styles.BadgeKindWarn
+			}
 		}
 
 	case acp.EventUserChunk:
@@ -286,11 +293,14 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 			return m, m.setNoticeKind(styles.BadgeKindInfo, fmt.Sprintf("thoughts: %v", m.showThoughts))
 		case "rename":
 			if arg != "" {
+				if m.db != nil && s.sessionPK != 0 {
+					if err := m.db.RenameSession(s.sessionPK, arg); err != nil {
+						return m, m.setNoticeKind(styles.BadgeKindError, "rename failed: "+err.Error())
+					}
+				}
 				s.title = arg
 				s.autoTitled = true
-				if m.db != nil && s.sessionPK != 0 {
-					_ = m.db.RenameSession(s.sessionPK, arg)
-				}
+				m.refreshLastSession()
 				return m, m.setNoticeKind(styles.BadgeKindSuccess, "renamed: "+arg)
 			}
 			return m, m.setNotice("usage: /rename <title>")
@@ -336,11 +346,15 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		runID := s.shellRunID
 		shellCtx, shellCancel := context.WithCancel(context.Background())
 		s.shellCancel = shellCancel
-		idx := len(s.blocks)
-		s.blocks = append(s.blocks, &block{kind: blockShell, cmd: shellCmd, shellRunning: true})
+		blk := s.appendBlock(&block{
+			kind:         blockShell,
+			cmd:          shellCmd,
+			shellRunID:   runID,
+			shellRunning: true,
+		})
 		s.followBottom = true
 		m.refreshViewport(s)
-		shellCmdExec := runShellCmd(shellCtx, s.id, idx, runID, s.cwd, shellCmd, defaultShellTimeout, maxShellOutputBytes)
+		shellCmdExec := runShellCmd(shellCtx, s.id, blk.id, runID, s.cwd, shellCmd, defaultShellTimeout, maxShellOutputBytes)
 		if histNotice != nil {
 			return m, tea.Batch(shellCmdExec, histNotice)
 		}
@@ -351,15 +365,22 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		return m, m.setNotice("agent is not ready")
 	}
 
+	var dbNotice tea.Cmd
 	// Auto-title session from the first meaningful user prompt so saved sessions
 	// are immediately distinguishable in the Session Browser.
 	if !s.autoTitled {
 		title := deriveSessionTitle(text)
 		if title != "" {
-			s.title = title
-			s.autoTitled = true
 			if m.db != nil && s.sessionPK != 0 {
-				_ = m.db.RenameSession(s.sessionPK, title)
+				if err := m.db.RenameSession(s.sessionPK, title); err != nil {
+					dbNotice = m.setNoticeKind(styles.BadgeKindError, "auto-title save failed: "+err.Error())
+				} else {
+					s.title = title
+					s.autoTitled = true
+				}
+			} else {
+				s.title = title
+				s.autoTitled = true
 			}
 		}
 	}
@@ -367,11 +388,13 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 	var histNotice tea.Cmd
 	if err := m.promptHist.Append(text); err != nil {
 		histNotice = m.setNotice("prompt history save failed: " + err.Error())
-	} else {
+	} else if dbNotice == nil {
 		m.clearNotice()
 	}
 	if m.db != nil && s.sessionPK != 0 {
-		_ = m.db.TouchSession(s.sessionPK, true)
+		if err := m.db.TouchSession(s.sessionPK, true); err != nil && dbNotice == nil {
+			dbNotice = m.setNoticeKind(styles.BadgeKindError, "session update failed: "+err.Error())
+		}
 	}
 	s.streaming = false
 	s.thinking = false
@@ -379,7 +402,7 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 	s.busySince = time.Now()
 	m.spinFrame = 0
 	m.resizeViewports()
-	s.blocks = append(s.blocks, &block{kind: blockUser, text: text})
+	s.appendBlock(&block{kind: blockUser, text: text})
 	s.followBottom = true
 	m.refreshViewport(s)
 
@@ -394,7 +417,9 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		},
 		m.ensureSpinner(),
 	}
-	if histNotice != nil {
+	if dbNotice != nil {
+		cmds = append(cmds, dbNotice)
+	} else if histNotice != nil {
 		cmds = append(cmds, histNotice)
 	}
 	return m, tea.Batch(cmds...)

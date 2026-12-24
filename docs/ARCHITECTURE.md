@@ -44,6 +44,8 @@ tests/
 ## Key Invariants
 
 - **Strict project-root confinement**: `fs/read_text_file`, `fs/write_text_file`, `@file` embedding, `@file` attaching from `dirFinder` in chat mode, and `/export` all pass through `acp.ResolveWithinRoot`, rejecting traversal (`../`), outside absolute paths, and escaping/dangling symlinks.
-- **Reliable ACP lifecycle**: Handshake enforces a 30s timeout and stops the subprocess on failure. `killProcessGroup` cancels `SIGKILL` escalation when `procDone` closes, preventing recycled-PGID kills. `Stop()` cancels pending calls and unblocks `SendPrompt`.
+- **Reliable ACP lifecycle**: Handshake enforces a 30s timeout and stops the subprocess on failure. `killProcessGroup` cancels `SIGKILL` escalation when `procDone` closes, preventing recycled-PGID kills. Incoming non-update requests are bounded by a 16-slot non-blocking semaphore (`reqSem`) while keeping `session/update` ordered inline. `Stop()` cancels pending calls and unblocks `SendPrompt`.
+- **Safe shell execution**: Interactive `!cmd`/`$cmd` commands run with a cancellable context, 2m timeout, 256 KiB bounded output buffer, monotonic block IDs (immune to `/clear` or tab switches), Unix process-group teardown, and Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+- **Consistent persistence**: SQLite schema creation and migrations execute inside a transaction with `DB.CheckHealth()`. All TUI DB mutations propagate errors and leave state untouched on failure. `History.Append()` writes to disk before mutating in-memory state under a mutex.
 - **Single source of truth for rendering**: All layout widths, borders, gradients, truncation, and colors flow through Lipgloss v2 and Charmtone tokens (`internal/styles/`).
 - **Backward-compatible storage**: SQLite migrations add the `archived` column if missing; `LoadHistory` hashes directory keys to eliminate collisions while reading legacy directories if present.

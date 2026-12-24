@@ -25,11 +25,13 @@ const (
 )
 
 type block struct {
+	id             uint64
 	kind           blockKind
 	text           string
 	toolCall       acp.ToolCall
 	cmd            string
 	exitCode       *int
+	shellRunID     int
 	shellRunning   bool
 	shellCancelled bool
 	shellTimedOut  bool
@@ -37,6 +39,25 @@ type block struct {
 	rendered       string
 	renderW        int
 	renderS        string
+}
+
+func (s *session) appendBlock(b *block) *block {
+	s.nextBlockID++
+	b.id = s.nextBlockID
+	s.blocks = append(s.blocks, b)
+	return b
+}
+
+func (s *session) findBlockByID(id uint64) *block {
+	if id == 0 {
+		return nil
+	}
+	for _, b := range s.blocks {
+		if b.id == id {
+			return b
+		}
+	}
+	return nil
 }
 
 func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, showThoughts, expandTools bool) string {

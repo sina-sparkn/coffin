@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 — Reliability & Production Hardening
+
+### Fixed
+- **Shell block identity**: Replaced mutable `blockIdx` targeting with stable monotonic block IDs (`uint64`) validated alongside `sessionID`, `blockShell` kind, and `shellRunID` so `/clear`, tab switches, and out-of-order completions can never overwrite unrelated blocks.
+- **History consistency & concurrency**: `History.Append()` now persists (with short-write and close checks) *before* updating in-memory `h.items`, protected by `sync.Mutex`, so failed writes remain retryable. `LoadHistory()` reports malformed JSONL lines while preserving valid entries.
+- **Database error propagation**: Removed silent ignores on `RenameSession`, `DeleteSession`, `TouchSession`, `SearchSessions`, and `meta_json` decoding; UI preserves state and displays error notices when DB operations fail.
+- **Transactional SQLite migrations**: Wrapped schema creation and `migrateSessions` in a transaction and added `DB.CheckHealth()`.
+- **Non-destructive log diagnostics**: `CheckLogWritable()` now checks existing files with `O_WRONLY|O_APPEND`, rejects directories, and checks nearest existing ancestor without creating missing directories. Expanded `coffin doctor` with Go runtime version, state dir perms, TTY status, and DB schema health.
+- **Windows process tree cleanup**: Implemented Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) in `internal/tui/shell_windows.go` with zero new dependencies.
+- **Portable shell & expanded tests**: Replaced Unix-only shell test commands with a pure-Go `TestMain` helper mode; added `db_errors_test.go`, history retry/concurrency/corrupt-DB tests, `TestRepeatedInitAndShutdown`, and overlay/state/resize-while-typing layout stress tests.
+
 ## 0.2.0 — Product Transformation
 
 ### Added

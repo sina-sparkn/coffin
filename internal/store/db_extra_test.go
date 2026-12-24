@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -170,5 +171,79 @@ func TestHistoryReportsLoadAndAppendErrors(t *testing.T) {
 	}
 	if bad.Err() == nil {
 		t.Fatal("expected History.Err() to record Append error")
+	}
+	// Failed append must NOT update in-memory items, so retrying succeeds.
+	if got := bad.Items(); len(got) != 0 {
+		t.Fatalf("expected in-memory history unchanged on failed write, got %v", got)
+	}
+	bad.path = filepath.Join(t.TempDir(), "prompt.jsonl")
+	if err := bad.Append("hello"); err != nil {
+		t.Fatalf("expected retry of same entry to persist after recovery: %v", err)
+	}
+	if got := bad.Items(); len(got) != 1 || got[0] != "hello" {
+		t.Fatalf("expected retried item persisted, got %v", got)
+	}
+
+	// 3. Malformed JSONL lines are reported while valid entries remain loaded.
+	hashed2, _ := historyDirName("/proj/malformed")
+	malFile := filepath.Join(stateDir, "coffin", "history", hashed2, "prompt.jsonl")
+	if err := os.MkdirAll(filepath.Dir(malFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := "{\"text\":\"good-1\"}\n{broken json\n{\"text\":\"good-2\"}\n"
+	if err := os.WriteFile(malFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mh := LoadHistory("/proj/malformed", "prompt")
+	if mh.Err() == nil || !strings.Contains(mh.Err().Error(), "malformed") {
+		t.Fatalf("expected malformed history warning, got %v", mh.Err())
+	}
+	if got := mh.Items(); len(got) != 2 || got[0] != "good-1" || got[1] != "good-2" {
+		t.Fatalf("expected valid entries preserved, got %v", got)
+	}
+}
+
+func TestHistoryConcurrentAppendAndRead(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	h := LoadHistory("/proj/concurrent", "prompt")
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		go func(n int) {
+			defer wg.Done()
+			_ = h.Append(strings.Repeat("x", n+1))
+		}(i)
+		go func() {
+			defer wg.Done()
+			_ = h.Items()
+			_ = h.Err()
+		}()
+	}
+	wg.Wait()
+	if h.Err() != nil {
+		t.Fatalf("unexpected concurrent history error: %v", h.Err())
+	}
+	if len(h.Items()) != 20 {
+		t.Fatalf("expected 20 entries, got %d", len(h.Items()))
+	}
+}
+
+func TestCorruptDBAndCheckHealth(t *testing.T) {
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.db")
+	if err := os.WriteFile(corruptPath, []byte("definitely not sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if db, err := Open(corruptPath); err == nil {
+		_ = db.Close()
+		t.Fatal("expected error opening corrupt database")
+	}
+
+	okDB, err := Open(filepath.Join(t.TempDir(), "ok.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer okDB.Close()
+	if err := okDB.CheckHealth(); err != nil {
+		t.Fatalf("CheckHealth failed on fresh DB: %v", err)
 	}
 }

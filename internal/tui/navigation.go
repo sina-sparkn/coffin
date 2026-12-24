@@ -574,24 +574,26 @@ func (m *Model) openSessionsModal() tea.Cmd {
 	m.sessFilter.Focus()
 	m.sessRenaming = false
 	m.sessConfirmID = 0
-	m.reloadSessionsList()
+	if err := m.reloadSessionsList(); err != nil {
+		return m.setNoticeKind(styles.BadgeKindError, "load sessions failed: "+err.Error())
+	}
 	m.overlay = overlaySessions
 	return nil
 }
 
-func (m *Model) reloadSessionsList() {
+func (m *Model) reloadSessionsList() error {
 	if m.db == nil {
-		return
+		return nil
 	}
 	list, err := m.db.SearchSessions(m.sessFilter.Value(), m.sessShowArch, 50)
 	if err != nil {
-		m.savedSessions = nil
-		return
+		return err
 	}
 	m.savedSessions = list
 	if m.sessCursor >= len(m.savedSessions) {
 		m.sessCursor = max(0, len(m.savedSessions)-1)
 	}
+	return nil
 }
 
 func (m Model) handleSessionsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -605,23 +607,32 @@ func (m Model) handleSessionsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "enter":
 			newTitle := strings.TrimSpace(m.sessRename.Value())
+			var noticeCmd tea.Cmd
 			if newTitle != "" && len(m.savedSessions) > 0 && m.sessCursor < len(m.savedSessions) {
 				sel := m.savedSessions[m.sessCursor]
 				if m.db != nil {
-					_ = m.db.RenameSession(sel.ID, newTitle)
+					if err := m.db.RenameSession(sel.ID, newTitle); err != nil {
+						m.sessRenaming = false
+						m.sessRename.Blur()
+						m.sessFilter.Focus()
+						return m, m.setNoticeKind(styles.BadgeKindError, "rename failed: "+err.Error())
+					}
 				}
 				for _, s := range m.sessions {
 					if s.sessionPK == sel.ID {
 						s.title = newTitle
 					}
 				}
+				noticeCmd = m.setNoticeKind(styles.BadgeKindSuccess, "session renamed")
 			}
 			m.sessRenaming = false
 			m.sessRename.Blur()
 			m.sessFilter.Focus()
-			m.reloadSessionsList()
+			if err := m.reloadSessionsList(); err != nil {
+				return m, m.setNoticeKind(styles.BadgeKindError, "reload sessions failed: "+err.Error())
+			}
 			m.refreshLastSession()
-			return m, m.setNoticeKind(styles.BadgeKindSuccess, "session renamed")
+			return m, noticeCmd
 		}
 		var cmd tea.Cmd
 		m.sessRename, cmd = m.sessRename.Update(msg)
@@ -648,7 +659,10 @@ func (m Model) handleSessionsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+a":
 		m.sessConfirmID = 0
 		m.sessShowArch = !m.sessShowArch
-		m.reloadSessionsList()
+		if err := m.reloadSessionsList(); err != nil {
+			m.sessShowArch = !m.sessShowArch
+			return m, m.setNoticeKind(styles.BadgeKindError, "load sessions failed: "+err.Error())
+		}
 		return m, nil
 	case "f2":
 		if len(m.savedSessions) > 0 && m.sessCursor < len(m.savedSessions) {
@@ -669,10 +683,15 @@ func (m Model) handleSessionsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.db != nil {
-			_ = m.db.DeleteSession(sel.ID)
+			if err := m.db.DeleteSession(sel.ID); err != nil {
+				m.sessConfirmID = 0
+				return m, m.setNoticeKind(styles.BadgeKindError, "delete failed: "+err.Error())
+			}
 		}
 		m.sessConfirmID = 0
-		m.reloadSessionsList()
+		if err := m.reloadSessionsList(); err != nil {
+			return m, m.setNoticeKind(styles.BadgeKindError, "reload sessions failed: "+err.Error())
+		}
 		m.refreshLastSession()
 		return m, m.setNoticeKind(styles.BadgeKindInfo, "deleted session: "+sel.Title)
 	case "enter":
@@ -686,7 +705,9 @@ func (m Model) handleSessionsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	m.sessConfirmID = 0
 	var cmd tea.Cmd
 	m.sessFilter, cmd = m.sessFilter.Update(msg)
-	m.reloadSessionsList()
+	if err := m.reloadSessionsList(); err != nil {
+		return m, tea.Batch(cmd, m.setNoticeKind(styles.BadgeKindError, "search failed: "+err.Error()))
+	}
 	return m, cmd
 }
 

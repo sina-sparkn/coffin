@@ -159,13 +159,26 @@ func TestLogDisabledViaEnv(t *testing.T) {
 
 func TestCheckLogWritable(t *testing.T) {
 	t.Setenv("COFFIN_LOG", "")
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
 	status, target, err := CheckLogWritable()
 	if err != nil || status != "writable" || target == "" {
 		t.Fatalf("expected writable log dir, got status=%q target=%q err=%v", status, target, err)
 	}
+	// Non-destructive check must not create nonexistent log directory.
+	if _, statErr := os.Stat(filepath.Join(stateDir, "coffin", "logs")); statErr == nil {
+		t.Fatal("expected CheckLogWritable not to create nonexistent log directory")
+	}
 
-	// Point COFFIN_LOG inside a regular file so directory creation fails.
+	// Point COFFIN_LOG at a directory instead of a file.
+	logDir := t.TempDir()
+	t.Setenv("COFFIN_LOG", logDir)
+	status, _, err = CheckLogWritable()
+	if err == nil || status != "error" {
+		t.Fatalf("expected error when COFFIN_LOG is a directory, got status=%q err=%v", status, err)
+	}
+
+	// Point COFFIN_LOG inside a regular file so directory lookup fails.
 	blocker := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
@@ -481,5 +494,49 @@ func TestShutdownDuringActiveToolRequest(t *testing.T) {
 	}
 	if len(c.reqSem) != 0 {
 		t.Fatalf("expected worker slots released after shutdown, got %d", len(c.reqSem))
+	}
+}
+
+func TestRepeatedInitAndShutdown(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		clientR, serverW := io.Pipe()
+		serverR, clientW := io.Pipe()
+		c := NewPipeClient(t.TempDir(), "repeat-test", clientR, clientW)
+
+		go func() {
+			defer serverW.Close()
+			sc := bufio.NewScanner(serverR)
+			for sc.Scan() {
+				var msg rpcMessage
+				if json.Unmarshal(sc.Bytes(), &msg) != nil {
+					continue
+				}
+				switch msg.Method {
+				case "initialize":
+					_, _ = serverW.Write([]byte(`{"jsonrpc":"2.0","id":` + string(msg.ID) + `,"result":{"protocolVersion":1}}` + "\n"))
+				case "session/new":
+					_, _ = serverW.Write([]byte(`{"jsonrpc":"2.0","id":` + string(msg.ID) + `,"result":{"sessionId":"s"}}` + "\n"))
+				}
+			}
+		}()
+
+		if err := c.Start(); err != nil {
+			t.Fatalf("cycle %d Start: %v", i, err)
+		}
+		select {
+		case ev := <-c.Events:
+			if ev.Kind != EventReady {
+				t.Fatalf("cycle %d expected EventReady, got %+v", i, ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("cycle %d timeout waiting for EventReady", i)
+		}
+		c.Stop()
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := c.Wait(waitCtx); err != nil {
+			cancel()
+			t.Fatalf("cycle %d Wait: %v", i, err)
+		}
+		cancel()
 	}
 }

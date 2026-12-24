@@ -172,23 +172,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.setNoticeKind(styles.BadgeKindSuccess, "mode: "+msg.modeID)
 
 	case shellDoneMsg:
-		if s := m.findSession(msg.sessionID); s != nil && msg.blockIdx < len(s.blocks) {
-			if s.shellRunID == msg.runID {
-				s.shellCancel = nil
-			}
-			b := s.blocks[msg.blockIdx]
-			b.text = msg.output
-			code := msg.exitCode
-			b.exitCode = &code
-			b.shellRunning = false
-			b.shellCancelled = msg.cancelled
-			b.shellTimedOut = msg.timedOut
-			b.shellTruncated = msg.truncated
-			if s == m.activeSession() {
-				m.refreshViewport(s)
-			} else {
-				s.dirty = true
-			}
+		s := m.findSession(msg.sessionID)
+		if s == nil {
+			return m, nil
+		}
+		if s.shellRunID == msg.runID {
+			s.shellCancel = nil
+		}
+		b := s.findBlockByID(msg.blockID)
+		if b == nil || b.kind != blockShell || b.shellRunID != msg.runID {
+			return m, nil
+		}
+		b.text = msg.output
+		code := msg.exitCode
+		b.exitCode = &code
+		b.shellRunning = false
+		b.shellCancelled = msg.cancelled
+		b.shellTimedOut = msg.timedOut
+		b.shellTruncated = msg.truncated
+		if s == m.activeSession() {
+			m.refreshViewport(s)
+		} else {
+			s.dirty = true
 		}
 		return m, nil
 
@@ -445,8 +450,8 @@ func (m Model) diagnosticsRows() []string {
 	}
 	dbStatus := t.IconError.Render("disabled")
 	if m.db != nil {
-		if err := m.db.Ping(); err == nil {
-			dbStatus = t.IconSuccess.Render("ok")
+		if err := m.db.CheckHealth(); err == nil {
+			dbStatus = t.IconSuccess.Render("ok (schema ready)")
 		} else {
 			dbStatus = t.IconError.Render(err.Error())
 		}
