@@ -623,9 +623,6 @@ func (m Model) handlePermissionKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if chosen != nil {
-		if strings.HasPrefix(p.toolCall.ToolCallID, "term-") && chosen.Kind == "allow_always" {
-			m.cfg.TerminalPolicy = "always"
-		}
 		m.resolvePermission(acp.RequestPermissionOutcome{Outcome: "selected", OptionID: chosen.OptionID})
 	}
 	return m, nil

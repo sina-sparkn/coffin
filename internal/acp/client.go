@@ -38,13 +38,10 @@ type Client struct {
 	// OnBeforeWrite is optionally invoked before fs/write_text_file overwrites
 	// a project file, providing the pre-write snapshot for revert/diff panels.
 	OnBeforeWrite func(path string, existed bool, oldContent, newContent string)
-	// OnTerminalPolicyAlways is invoked when the user chooses "allow_always"
-	// on a terminal/create confirmation dialog so the frontend can persist it.
-	OnTerminalPolicyAlways func()
 
-	termPolicyMu     sync.Mutex
-	terminalPolicy   string // "ask" (default), "session", "always"
-	termSessionAllow bool
+	termPolicyMu       sync.Mutex
+	terminalPolicy     string          // "ask" (default), "session", "always"
+	termSessionAllowed map[string]bool // exact "command\x00cwd" entries approved for this session
 
 	Capabilities    AgentCapabilities
 	AgentInfo       *Implementation
@@ -760,7 +757,9 @@ func (c *Client) SetTerminalPolicy(policy string) {
 		p = "ask"
 	}
 	c.terminalPolicy = p
-	c.termSessionAllow = p == "session" || p == "always"
+	if p == "ask" {
+		c.termSessionAllowed = nil
+	}
 }
 
 func (c *Client) formatTerminalCommand(p TerminalCreateParams) string {
@@ -788,14 +787,16 @@ func (c *Client) confirmTerminalCreate(msgID json.RawMessage, p TerminalCreatePa
 		}
 		cwd = resolved
 	}
+	fullCmd := c.formatTerminalCommand(p)
+	exactKey := fullCmd + "\x00" + cwd
+
 	c.termPolicyMu.Lock()
-	allowed := c.terminalPolicy == "always" || c.terminalPolicy == "session" || c.termSessionAllow
+	allowed := c.terminalPolicy == "always" || c.terminalPolicy == "session" || c.termSessionAllowed[exactKey]
 	c.termPolicyMu.Unlock()
 	if allowed {
 		return true, nil
 	}
 
-	fullCmd := c.formatTerminalCommand(p)
 	dangerLevel, dangerReason := ClassifyCommand(p.Command, p.Args)
 	replyCh := make(chan RequestPermissionOutcome, 1)
 	c.emit(Event{
@@ -803,8 +804,7 @@ func (c *Client) confirmTerminalCreate(msgID json.RawMessage, p TerminalCreatePa
 		PermID: "term-" + normalizeID(msgID),
 		PermOpts: []PermissionOption{
 			{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
-			{OptionID: "allow_session", Name: "Allow for session", Kind: "allow_session"},
-			{OptionID: "allow_always", Name: "Allow always (save to config)", Kind: "allow_always"},
+			{OptionID: "allow_session", Name: "Allow this command for session", Kind: "allow_session"},
 			{OptionID: "reject_once", Name: "Reject", Kind: "reject_once"},
 		},
 		ToolCall: ToolCall{
@@ -829,17 +829,11 @@ func (c *Client) confirmTerminalCreate(msgID json.RawMessage, p TerminalCreatePa
 			return true, nil
 		case "allow_session":
 			c.termPolicyMu.Lock()
-			c.termSessionAllow = true
-			c.termPolicyMu.Unlock()
-			return true, nil
-		case "allow_always":
-			c.termPolicyMu.Lock()
-			c.terminalPolicy = "always"
-			c.termSessionAllow = true
-			c.termPolicyMu.Unlock()
-			if c.OnTerminalPolicyAlways != nil {
-				c.OnTerminalPolicyAlways()
+			if c.termSessionAllowed == nil {
+				c.termSessionAllowed = make(map[string]bool)
 			}
+			c.termSessionAllowed[exactKey] = true
+			c.termPolicyMu.Unlock()
 			return true, nil
 		default:
 			return false, nil

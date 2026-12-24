@@ -25,8 +25,6 @@ func TestPhase2TerminalCreatePolicy(t *testing.T) {
 	defer clientW.Close()
 
 	c := NewPipeClient(root, "term-policy", clientR, clientW)
-	var alwaysCalled bool
-	c.OnTerminalPolicyAlways = func() { alwaysCalled = true }
 
 	replies := make(chan rpcMessage, 8)
 	go func() {
@@ -78,7 +76,7 @@ func TestPhase2TerminalCreatePolicy(t *testing.T) {
 		t.Fatal("rejected terminal command must not execute")
 	}
 
-	// 2. allow_session: runs command AND skips prompt on subsequent create.
+	// 2. allow_session: runs command AND skips prompt ONLY for the exact same command & cwd.
 	sendCreate(2, "-c", "echo ok > "+marker)
 	select {
 	case ev := <-c.Events:
@@ -98,12 +96,12 @@ func TestPhase2TerminalCreatePolicy(t *testing.T) {
 		t.Fatal("timeout waiting for reply 2")
 	}
 
-	// Third command must NOT prompt again in this session.
-	sendCreate(3, "-c", "true")
+	// Exact same command must NOT prompt again in this session.
+	sendCreate(3, "-c", "echo ok > "+marker)
 	select {
 	case ev := <-c.Events:
 		if ev.Kind == EventPermission {
-			t.Fatal("did not expect prompt after allow_session")
+			t.Fatal("did not expect prompt for exact same allowed command")
 		}
 	case r := <-replies:
 		if r.Error != nil {
@@ -113,28 +111,24 @@ func TestPhase2TerminalCreatePolicy(t *testing.T) {
 		t.Fatal("timeout waiting for reply 3")
 	}
 
-	// 3. Reset to ask and verify allow_always calls OnTerminalPolicyAlways.
-	c.SetTerminalPolicy("ask")
+	// Different command MUST still prompt.
 	sendCreate(4, "-c", "true")
 	select {
 	case ev := <-c.Events:
 		if ev.Kind != EventPermission {
-			t.Fatalf("expected EventPermission, got %v", ev.Kind)
+			t.Fatalf("expected EventPermission for different command, got %v", ev.Kind)
 		}
-		ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_always"}
+		ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_once"}
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected confirmation prompt for 4th create")
+		t.Fatal("expected confirmation prompt for different command")
 	}
 	select {
 	case r := <-replies:
 		if r.Error != nil {
-			t.Fatalf("expected success after allow_always, got %v", r.Error)
+			t.Fatalf("expected success after allow_once, got %v", r.Error)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for reply 4")
-	}
-	if !alwaysCalled {
-		t.Fatal("expected OnTerminalPolicyAlways callback to be invoked")
 	}
 	c.Stop()
 }

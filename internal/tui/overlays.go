@@ -192,7 +192,7 @@ func permissionShortcut(kind string) string {
 func permissionConsequence(kind string) string {
 	switch kind {
 	case "allow_session":
-		return "Note: allows terminal commands for the rest of this session."
+		return "Note: allows only this exact command and cwd for the rest of this session."
 	case "allow_always":
 		return "Note: grants permission for similar actions permanently."
 	case "reject_always":

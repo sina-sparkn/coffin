@@ -8,7 +8,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"coffin/internal/acp"
 	"coffin/internal/agents"
-	"coffin/internal/config"
 	"coffin/internal/styles"
 	"context"
 )
@@ -28,11 +27,6 @@ func (m Model) launchSession(a agents.Agent, resumeID string, sessionPK int64, t
 
 	c := acp.NewClient(cwd, a.Name, a.Command, resumeID)
 	c.SetTerminalPolicy(m.cfg.TerminalPolicy)
-	cfgCopy := m.cfg
-	c.OnTerminalPolicyAlways = func() {
-		cfgCopy.TerminalPolicy = "always"
-		_ = config.Save("", cfgCopy)
-	}
 	s := &session{
 		id:           sid,
 		agent:        a,
