@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"charm.land/lipgloss/v2"
 	"coffin/internal/acp"
@@ -11,6 +12,7 @@ import (
 )
 
 type permRequest struct {
+	shownAt    time.Time
 	sessionIdx int
 	opts       []acp.PermissionOption
 	toolCall   acp.ToolCall

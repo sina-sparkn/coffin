@@ -4,15 +4,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/spf13/cobra"
 	"coffin/internal/acp"
 	"coffin/internal/agents"
 	"coffin/internal/store"
 	"coffin/internal/styles"
 	"coffin/internal/tui"
+	"github.com/spf13/cobra"
 )
 
 func main() {
@@ -40,7 +41,7 @@ func main() {
 	}
 	root.Flags().StringVarP(&agentFlag, "agent", "a", "", "Launch a bundled ACP agent by short name or identity")
 
-	root.AddCommand(&cobra.Command{
+	acpCmd := &cobra.Command{
 		Use:   "acp <command...>",
 		Short: "Launch any custom ACP agent command",
 		Args:  cobra.MinimumNArgs(1),
@@ -49,10 +50,13 @@ func main() {
 			if err != nil {
 				return err
 			}
-			a := agents.Custom(strings.Join(args, " "))
+			a := agents.Custom(commandLine(args))
 			return runTUI(cwd, &a)
 		},
-	})
+	}
+	// Everything after the agent binary belongs to the agent, flags included.
+	acpCmd.Flags().SetInterspersed(false)
+	root.AddCommand(acpCmd)
 
 	root.AddCommand(&cobra.Command{
 		Use:   "agents",
@@ -124,7 +128,32 @@ func resolveDir(args []string) (string, error) {
 	if len(args) > 0 {
 		dir = args[0]
 	}
-	return filepath.Abs(dir)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if info, err := os.Stat(abs); err != nil {
+		return "", err
+	} else if !info.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", abs)
+	}
+	return abs, nil
+}
+
+// commandLine rebuilds a shell command. A single argument is already a full
+// command line; multiple arguments keep their boundaries.
+func commandLine(args []string) string {
+	if len(args) == 1 || runtime.GOOS == "windows" {
+		return strings.Join(args, " ")
+	}
+	out := make([]string, len(args))
+	for i, a := range args {
+		if a == "" || strings.ContainsAny(a, " \t\n\"'\\$`&|;<>()*?[]#~") {
+			a = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+		out[i] = a
+	}
+	return strings.Join(out, " ")
 }
 
 func runTUI(cwd string, initAgent *agents.Agent) error {

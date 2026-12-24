@@ -25,6 +25,9 @@ import (
 	"coffin/internal/styles"
 )
 
+// permGrace is how long a new permission dialog ignores approval keys.
+const permGrace = 500 * time.Millisecond
+
 type viewMode int
 
 const (
@@ -824,6 +827,10 @@ func (m Model) handlePermissionKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	p := m.permQueue[0]
+	// Keys already in flight when the dialog appears must not approve it.
+	if (key == "enter" || key == "a" || key == "A") && time.Since(p.shownAt) < permGrace {
+		return m, nil
+	}
 	var chosen *acp.PermissionOption
 	switch key {
 	case "up", "k":
@@ -871,6 +878,9 @@ func findPermByKind(opts []acp.PermissionOption, kind string) *acp.PermissionOpt
 func (m *Model) resolvePermission(outcome acp.RequestPermissionOutcome) {
 	p := m.permQueue[0]
 	m.permQueue = m.permQueue[1:]
+	if len(m.permQueue) > 0 {
+		m.permQueue[0].shownAt = time.Now()
+	}
 	select {
 	case p.reply <- outcome:
 	default:
@@ -1119,6 +1129,7 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 			opts:       ev.PermOpts,
 			toolCall:   ev.ToolCall,
 			reply:      ev.PermReply,
+			shownAt:    time.Now(),
 		})
 		m.overlay = overlayPermission
 

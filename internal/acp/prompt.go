@@ -70,6 +70,11 @@ func ResolveWithinRoot(root, p string) (string, error) {
 			}
 			return realCheck, nil
 		}
+		// A symlink that cannot be resolved (dangling or looping) would be
+		// followed on write, possibly outside the root.
+		if fi, err := os.Lstat(check); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("path %q is an unresolvable symlink", p)
+		}
 		parent := filepath.Dir(check)
 		if parent == check {
 			break
