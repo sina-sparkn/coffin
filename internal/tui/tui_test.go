@@ -3,11 +3,14 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/bubbles/v2/viewport"
 	"charm.land/lipgloss/v2"
 	"coffin/internal/acp"
 	"coffin/internal/styles"
@@ -199,5 +202,66 @@ func TestDirFinderNavigationAndHelpShortcut(t *testing.T) {
 	m = next.(Model)
 	if !strings.Contains(m.notice, "too narrow") {
 		t.Fatalf("expected narrow-terminal notice, got %q", m.notice)
+	}
+}
+
+func TestLoadingBarAndShimmer(t *testing.T) {
+	m := New(Options{CWD: t.TempDir()})
+	m.width = 90
+	m.height = 30
+	s := &session{
+		id:           1,
+		state:        stateBusy,
+		busySince:    time.Now().Add(-1500 * time.Millisecond),
+		thinking:     true,
+		followBottom: true,
+		vp:           viewport.New(viewport.WithWidth(60), viewport.WithHeight(10)),
+	}
+	m.spinFrame = 25
+	bar := m.viewLoadingBar(s, m.width)
+	plain := regexp.MustCompile(`\x1b\[[0-9;]*m`).ReplaceAllString(bar, "")
+	if len(plain) < 18 || !strings.HasPrefix(plain, "  ") || !strings.Contains(plain, "1s") || strings.Contains(plain, "\n") {
+		t.Fatalf("expected inline Crush 15-cell anim line aligned to col 2 with elapsed timer, got:\n%q", plain)
+	}
+	s.renderedBody = "  hello"
+	m.applyViewportContent(s)
+	vpPlain := regexp.MustCompile(`\x1b\[[0-9;]*m`).ReplaceAllString(s.vp.View(), "")
+	vpLines := strings.Split(vpPlain, "\n")
+	if len(vpLines) < 3 || strings.TrimRight(vpLines[0], " ") != "  hello" || strings.TrimSpace(vpLines[1]) != "" || !strings.HasPrefix(vpLines[2], "  ") || !strings.Contains(vpLines[2], "1s") {
+		t.Fatalf("expected loading anim inline right below user message, got:\n%q", vpPlain)
+	}
+	if w := lipgloss.Width(bar); w > m.width {
+		t.Fatalf("loading bar width %d exceeded terminal width %d", w, m.width)
+	}
+	if got := m.viewLoadingBar(&session{state: stateIdle}, m.width); got != "" {
+		t.Fatalf("expected empty loading bar when idle, got %q", got)
+	}
+}
+
+func TestCancellingNoticeClears(t *testing.T) {
+	m := New(Options{CWD: t.TempDir()})
+	s := &session{id: 1, state: stateBusy, vp: viewport.New(viewport.WithWidth(60), viewport.WithHeight(10))}
+	m.sessions = []*session{s}
+	m.setNotice("cancelling turn…")
+
+	// Prompt done must clear "cancelling turn…" immediately.
+	next, _ := m.handlePromptDone(promptDoneMsg{sessionID: 1, stop: "cancelled"})
+	m = next.(Model)
+	if m.notice != "" {
+		t.Fatalf("expected cancelling notice cleared on prompt done, got %q", m.notice)
+	}
+
+	// Auto-clear ignores stale sequence numbers and clears the active one.
+	m.setNotice("temp")
+	staleSeq := m.noticeSeq - 1
+	next, _ = m.Update(clearNoticeMsg{seq: staleSeq})
+	m = next.(Model)
+	if m.notice != "temp" {
+		t.Fatalf("stale clearNoticeMsg cleared active notice: %q", m.notice)
+	}
+	next, _ = m.Update(clearNoticeMsg{seq: m.noticeSeq})
+	m = next.(Model)
+	if m.notice != "" {
+		t.Fatalf("expected active notice cleared, got %q", m.notice)
 	}
 }

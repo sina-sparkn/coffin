@@ -373,6 +373,41 @@ func (t Theme) Gradient(s string) string {
 	return b.String()
 }
 
+// CrushAnimFrame renders Crush's signature 15-cell cycling scrambled-rune
+// gradient animation (Charple→Dolly) with staggered '.' entrance and a subtle
+// Oyster elapsed timer suffix. Matches inspires/crush/internal/ui/anim/anim.go.
+func (t Theme) CrushAnimFrame(frame int, elapsed string) string {
+	const (
+		size          = 15
+		maxBirthSteps = 20
+		runes         = "0123456789abcdefABCDEF~!@#$£€%^&*()+=_"
+	)
+	alphabet := []rune(runes)
+	ramp := lipgloss.Blend1D(size*3, t.Primary, t.Secondary, t.Primary, t.Secondary)
+	var b strings.Builder
+	b.WriteString("  ")
+	for i := 0; i < size; i++ {
+		colorIdx := (i + frame) % len(ramp)
+		st := lipgloss.NewStyle().Foreground(ramp[colorIdx])
+		birth := (i*7 + 3) % maxBirthSteps
+		if frame < birth {
+			b.WriteString(st.Render("."))
+			continue
+		}
+		// Deterministic pseudo-random glyph cycle per column & frame.
+		idx := ((frame*11 + i*17) ^ (frame >> 1)) % len(alphabet)
+		if idx < 0 {
+			idx += len(alphabet)
+		}
+		b.WriteString(st.Render(string(alphabet[idx])))
+	}
+	if elapsed != "" {
+		b.WriteString(" ")
+		b.WriteString(lipgloss.NewStyle().Foreground(t.FgMostSubtle).Render(elapsed))
+	}
+	return b.String()
+}
+
 // RenderHeader renders Crush's signature compact header bar with ╱╱╱ diagonals,
 // strictly fitting within width.
 func (t Theme) RenderHeader(width int, rightMeta string) string {

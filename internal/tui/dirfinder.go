@@ -133,7 +133,7 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 	title := t.BadgeSubtle.Render("FILES")
 	if d.focused {
 		borderColor = t.Primary
-		title = t.BadgePrimary.Render("FILES") + " " + lipgloss.NewStyle().Foreground(t.Secondary).Bold(true).Render("●")
+		title = t.BadgePrimary.Render("FILES")
 	}
 	boxStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -149,7 +149,7 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 	lines = append(lines, d.filter.View())
 	lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, inner)))
 
-	maxRows := max(1, height-7)
+	maxRows := max(1, height-6)
 	start := 0
 	if d.cursor >= maxRows {
 		start = d.cursor - maxRows + 1
@@ -177,17 +177,7 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 		}
 	}
 	if len(d.filtered) == 0 {
-		lines = append(lines, t.Muted.Render(styles.Truncate("  (empty)", inner)))
+		lines = append(lines, t.Muted.Render("  empty"))
 	}
-
-	target := max(len(lines), height-2)
-	for len(lines) < target-1 {
-		lines = append(lines, "")
-	}
-	hint := "tab focus • f1 help"
-	if d.focused {
-		hint = "enter open/@file • bs up"
-	}
-	lines = append(lines, t.Muted.Render(styles.Truncate(hint, inner)))
 	return boxStyle.Width(width).Height(height).Render(strings.Join(lines, "\n"))
 }
