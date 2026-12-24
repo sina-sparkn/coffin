@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -172,10 +173,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case shellDoneMsg:
 		if s := m.findSession(msg.sessionID); s != nil && msg.blockIdx < len(s.blocks) {
+			if s.shellRunID == msg.runID {
+				s.shellCancel = nil
+			}
 			b := s.blocks[msg.blockIdx]
 			b.text = msg.output
 			code := msg.exitCode
 			b.exitCode = &code
+			b.shellRunning = false
+			b.shellCancelled = msg.cancelled
+			b.shellTimedOut = msg.timedOut
+			b.shellTruncated = msg.truncated
 			if s == m.activeSession() {
 				m.refreshViewport(s)
 			} else {
@@ -443,13 +451,35 @@ func (m Model) diagnosticsRows() []string {
 			dbStatus = t.IconError.Render(err.Error())
 		}
 	}
+	logStatus, logTarget, logErr := acp.CheckLogWritable()
+	logLine := t.IconSuccess.Render("writable") + " (" + logTarget + ")"
+	if logStatus == "disabled" {
+		logLine = t.Muted.Render("disabled") + " (" + logTarget + ")"
+	} else if logErr != nil {
+		logLine = t.IconError.Render("unwritable") + " (" + logErr.Error() + ")"
+	}
+	termEnv := os.Getenv("TERM")
+	if termEnv == "" {
+		termEnv = "(unset)"
+	}
+	colorTerm := os.Getenv("COLORTERM")
+	if colorTerm == "" {
+		colorTerm = "(unset)"
+	}
 	rows := []string{
 		fmt.Sprintf("Version:     coffin %s (ACP protocol v%d)", acp.Version, acp.ProtocolVersion),
-		fmt.Sprintf("Terminal:    %dx%d", m.width, m.height),
+		fmt.Sprintf("Terminal:    %dx%d (TERM=%s COLORTERM=%s NO_COLOR=%v)", m.width, m.height, termEnv, colorTerm, os.Getenv("NO_COLOR") != ""),
 		fmt.Sprintf("Agents:      %d/%d detected on PATH", ready, len(m.catalog)),
 		fmt.Sprintf("Database:    %s (%s)", dbStatus, store.StateDir()),
-		fmt.Sprintf("Logs:        %s", acp.LogDir()),
+		fmt.Sprintf("Logs:        %s", logLine),
+		fmt.Sprintf("Sessions:    %s", t.Muted.Render("metadata only; transcript restore requires agent loadSession")),
 		fmt.Sprintf("Active CWD:  %s", m.activeProjectRoot()),
+	}
+	if m.promptHist.Err() != nil {
+		rows = append(rows, "Prompt Hist: "+t.IconError.Render(m.promptHist.Err().Error()))
+	}
+	if m.shellHist.Err() != nil {
+		rows = append(rows, "Shell Hist:  "+t.IconError.Render(m.shellHist.Err().Error()))
 	}
 	if s := m.activeSession(); s != nil && s.client != nil {
 		rows = append(rows,

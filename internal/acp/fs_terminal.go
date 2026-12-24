@@ -3,6 +3,7 @@ package acp
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,12 +26,28 @@ type managedTerminal struct {
 	mu       sync.Mutex
 }
 
+func readBounded(r io.Reader, limit int64, label string) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file %q exceeds %d MiB read limit", label, limit/(1024*1024))
+	}
+	return data, nil
+}
+
 func (c *Client) readTextFile(p FSReadParams) (string, error) {
 	resolved, err := ResolveWithinRoot(c.ProjectRoot, p.Path)
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(resolved)
+	f, err := os.Open(resolved)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
@@ -40,7 +57,7 @@ func (c *Client) readTextFile(p FSReadParams) (string, error) {
 	if info.Size() > maxReadFileBytes {
 		return "", fmt.Errorf("file %q exceeds %d MiB read limit", p.Path, maxReadFileBytes/(1024*1024))
 	}
-	data, err := os.ReadFile(resolved)
+	data, err := readBounded(f, maxReadFileBytes, p.Path)
 	if err != nil {
 		return "", err
 	}
@@ -108,15 +125,6 @@ func (c *Client) terminalCreate(p TerminalCreateParams) (string, error) {
 	if strings.TrimSpace(p.Command) == "" {
 		return "", errors.New("empty command")
 	}
-	c.termMu.Lock()
-	if len(c.terminals) >= maxTerminals {
-		c.termMu.Unlock()
-		return "", fmt.Errorf("maximum concurrent terminals reached (%d)", maxTerminals)
-	}
-	c.termSeq++
-	id := fmt.Sprintf("terminal-%d", c.termSeq)
-	c.termMu.Unlock()
-
 	cwd := c.ProjectRoot
 	if p.CWD != "" {
 		resolved, err := ResolveWithinRoot(c.ProjectRoot, p.CWD)
@@ -129,6 +137,30 @@ func (c *Client) terminalCreate(p TerminalCreateParams) (string, error) {
 	if limit <= 0 {
 		limit = defaultTermMaxBuf
 	}
+	buf := &cappedBuffer{limit: limit}
+
+	// Atomically reserve a terminal slot while holding termMu so concurrent
+	// requests can never exceed maxTerminals.
+	c.termMu.Lock()
+	if len(c.terminals) >= maxTerminals {
+		c.termMu.Unlock()
+		return "", fmt.Errorf("maximum concurrent terminals reached (%d)", maxTerminals)
+	}
+	c.termSeq++
+	id := fmt.Sprintf("terminal-%d", c.termSeq)
+	doneCh := make(chan struct{})
+	c.terminals[id] = &managedTerminal{id: id, buf: buf, done: doneCh}
+	c.termMu.Unlock()
+
+	started := false
+	defer func() {
+		if !started {
+			c.termMu.Lock()
+			delete(c.terminals, id)
+			c.termMu.Unlock()
+		}
+	}()
+
 	cmd := exec.CommandContext(c.ctx, p.Command, p.Args...)
 	cmd.Dir = cwd
 	setProcessGroup(cmd)
@@ -137,14 +169,14 @@ func (c *Client) terminalCreate(p TerminalCreateParams) (string, error) {
 		env = append(env, ev.Name+"="+ev.Value)
 	}
 	cmd.Env = env
-	buf := &cappedBuffer{limit: limit}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
+	started = true
 
-	mt := &managedTerminal{id: id, cmd: cmd, buf: buf, done: make(chan struct{})}
+	mt := &managedTerminal{id: id, cmd: cmd, buf: buf, done: doneCh}
 	c.termMu.Lock()
 	c.terminals[id] = mt
 	c.termMu.Unlock()

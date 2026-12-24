@@ -107,7 +107,28 @@ func main() {
 			fmt.Printf("  version:   coffin %s (ACP protocol v%d)\n", acp.Version, acp.ProtocolVersion)
 			fmt.Printf("  platform:  %s/%s\n", runtime.GOOS, runtime.GOARCH)
 			fmt.Printf("  state dir: %s\n", store.StateDir())
-			fmt.Printf("  log dir:   %s\n", acp.LogDir())
+
+			logStatus, logTarget, logErr := acp.CheckLogWritable()
+			switch logStatus {
+			case "writable":
+				fmt.Printf("  logs:      %s (%s)\n", t.IconSuccess.Render("writable"), logTarget)
+			case "disabled":
+				fmt.Printf("  logs:      %s (%s)\n", t.Muted.Render("disabled"), logTarget)
+			default:
+				fmt.Printf("  logs:      %s (%s: %v)\n", t.IconError.Render("unwritable"), logTarget, logErr)
+			}
+
+			termEnv := os.Getenv("TERM")
+			if termEnv == "" {
+				termEnv = "(unset)"
+			}
+			colorTerm := os.Getenv("COLORTERM")
+			if colorTerm == "" {
+				colorTerm = "(unset)"
+			}
+			noColor := os.Getenv("NO_COLOR") != ""
+			fmt.Printf("  terminal:  TERM=%s COLORTERM=%s NO_COLOR=%v\n", termEnv, colorTerm, noColor)
+
 			if db, err := store.Open(""); err != nil {
 				fmt.Printf("  database:  %s (%v)\n", t.IconError.Render("error"), err)
 			} else {
@@ -119,6 +140,8 @@ func main() {
 					fmt.Printf("  database:  %s (%d active sessions)\n", t.IconSuccess.Render("ok"), len(list))
 				}
 			}
+			fmt.Printf("  sessions:  %s\n", t.Muted.Render("metadata only; transcript restore requires agent ACP loadSession"))
+
 			statuses := agents.DiscoverAll()
 			ready := 0
 			for _, st := range statuses {

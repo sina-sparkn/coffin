@@ -215,6 +215,7 @@ func renderSessionsModal(
 	}
 
 	lines = append(lines, "")
+	lines = append(lines, t.Muted.Render(styles.Truncate("Note: SQLite stores metadata only; transcript restore requires agent loadSession.", innerW)))
 	lines = append(lines, t.Muted.Render(styles.Truncate("enter resume • f2 rename • ctrl+x delete • ctrl+a archive • esc close", innerW)))
 
 	box := t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))

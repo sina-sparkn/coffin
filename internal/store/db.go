@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,7 +91,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 		return nil, err
 	}
 	// Forward-compatible migration for archived column.
-	_ = migrateSessions(conn)
+	if err := migrateSessions(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	return &DB{conn: conn}, nil
 }
 
@@ -99,7 +103,6 @@ func migrateSessions(conn *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 	hasArchived := false
 	for rows.Next() {
 		var cid int
@@ -107,9 +110,20 @@ func migrateSessions(conn *sql.DB) error {
 		var notnull int
 		var dflt sql.NullString
 		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "archived" {
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "archived" {
 			hasArchived = true
 		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
 	}
 	if !hasArchived {
 		_, err = conn.Exec(`ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`)
@@ -250,8 +264,9 @@ func (d *DB) LatestSession(cwd string) (*Session, error) {
 
 // History persists prompt/shell entries per project as JSONL.
 type History struct {
-	path  string
-	items []string
+	path    string
+	items   []string
+	lastErr error
 }
 
 func historyDirName(projectRoot string) (hashed, legacy string) {
@@ -277,6 +292,9 @@ func LoadHistory(projectRoot, kind string) *History {
 	h := &History{path: path}
 	f, err := os.Open(readPath)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			h.lastErr = err
+		}
 		return h
 	}
 	defer f.Close()
@@ -290,33 +308,58 @@ func LoadHistory(projectRoot, kind string) *History {
 			h.items = append(h.items, entry.Text)
 		}
 	}
+	if err := sc.Err(); err != nil {
+		h.lastErr = err
+	}
 	return h
 }
 
-func (h *History) Append(text string) {
+func (h *History) Append(text string) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return
+		return nil
 	}
 	if len(h.items) > 0 && h.items[len(h.items)-1] == text {
-		return
+		return nil
 	}
 	h.items = append(h.items, text)
 	if err := os.MkdirAll(filepath.Dir(h.path), 0o700); err != nil {
-		return
+		h.lastErr = err
+		return err
 	}
 	f, err := os.OpenFile(h.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return
+		h.lastErr = err
+		return err
 	}
-	defer f.Close()
 	b, err := json.Marshal(struct {
 		Text string `json:"text"`
 		At   string `json:"at"`
 	}{Text: text, At: time.Now().UTC().Format(time.RFC3339)})
-	if err == nil {
-		_, _ = f.Write(append(b, '\n'))
+	if err != nil {
+		_ = f.Close()
+		h.lastErr = err
+		return err
 	}
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		_ = f.Close()
+		h.lastErr = err
+		return err
+	}
+	if err := f.Close(); err != nil {
+		h.lastErr = err
+		return err
+	}
+	h.lastErr = nil
+	return nil
+}
+
+// Err returns the most recent history load or persistence error, if any.
+func (h *History) Err() error {
+	if h == nil {
+		return nil
+	}
+	return h.lastErr
 }
 
 func (h *History) Items() []string { return h.items }

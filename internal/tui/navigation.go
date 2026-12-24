@@ -419,6 +419,11 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch key {
 	case "esc":
+		if s != nil && s.shellCancel != nil {
+			s.shellCancel()
+			s.shellCancel = nil
+			return m, m.setNotice("cancelling shell command…")
+		}
 		if s != nil && s.state == stateConnecting && s.client != nil {
 			s.client.Stop()
 			s.state = stateExited

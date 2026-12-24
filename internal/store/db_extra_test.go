@@ -1,7 +1,10 @@
 package store
 
 import (
+	"database/sql"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -49,5 +52,123 @@ func TestHistoryHashPreventsCollision(t *testing.T) {
 	}
 	if len(r2) != 1 || r2[0] != "from-second" {
 		t.Fatalf("unexpected h2: %v", r2)
+	}
+}
+
+func TestMigrateLegacySchemaAddsArchived(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	const oldSchema = `
+CREATE TABLE sessions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	agent TEXT NOT NULL,
+	agent_identity TEXT NOT NULL,
+	agent_session_id TEXT NOT NULL,
+	title TEXT NOT NULL,
+	protocol TEXT NOT NULL DEFAULT 'acp',
+	prompt_count INTEGER NOT NULL DEFAULT 0,
+	meta_json TEXT NOT NULL DEFAULT '{}',
+	created_at TEXT NOT NULL,
+	last_used TEXT NOT NULL
+);`
+	if _, err := raw.Exec(oldSchema); err != nil {
+		_ = raw.Close()
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO sessions (agent, agent_identity, agent_session_id, title, protocol, prompt_count, meta_json, created_at, last_used)
+		 VALUES ('Claude Code', 'claude.com', 'legacy-1', 'Old Session', 'acp', 3, '{"cwd":"/old"}', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')`,
+	); err != nil {
+		_ = raw.Close()
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	_ = raw.Close()
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy db: %v", err)
+	}
+	defer db.Close()
+
+	list, err := db.ListSessions(10)
+	if err != nil {
+		t.Fatalf("ListSessions after migration: %v", err)
+	}
+	if len(list) != 1 || list[0].Title != "Old Session" || list[0].PromptCount != 3 || list[0].Archived {
+		t.Fatalf("unexpected migrated session: %+v", list)
+	}
+	if err := db.ArchiveSession(list[0].ID, true); err != nil {
+		t.Fatalf("ArchiveSession after migration: %v", err)
+	}
+	// Re-opening an already migrated database must remain a clean no-op.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-Open migrated db: %v", err)
+	}
+	defer db2.Close()
+	arch, err := db2.SearchSessions("", true, 10)
+	if err != nil || len(arch) != 1 || !arch[0].Archived {
+		t.Fatalf("expected archived state preserved across re-open: %+v (err=%v)", arch, err)
+	}
+}
+
+func TestOpenReturnsMigrationError(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "broken.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	// Create a view named sessions so ALTER TABLE fails while CREATE TABLE IF NOT EXISTS succeeds.
+	if _, err := raw.Exec(`CREATE VIEW sessions AS SELECT 1 AS id`); err != nil {
+		_ = raw.Close()
+		t.Fatalf("create view: %v", err)
+	}
+	_ = raw.Close()
+
+	db, err := Open(dbPath)
+	if err == nil {
+		_ = db.Close()
+		t.Fatal("expected migration error from Open(), got nil")
+	}
+	if db != nil {
+		t.Fatal("expected nil DB when migration fails")
+	}
+}
+
+func TestHistoryReportsLoadAndAppendErrors(t *testing.T) {
+	// 1. LoadHistory reports scanner errors (line exceeding 1 MiB token cap).
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+	hashed, _ := historyDirName("/proj/oversize")
+	histFile := filepath.Join(stateDir, "coffin", "history", hashed, "prompt.jsonl")
+	if err := os.MkdirAll(filepath.Dir(histFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hugeLine := `{"text":"` + strings.Repeat("a", 1024*1024+16) + `"}` + "\n"
+	if err := os.WriteFile(histFile, []byte(hugeLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := LoadHistory("/proj/oversize", "prompt")
+	if h.Err() == nil {
+		t.Fatal("expected LoadHistory to record scanner error for oversized line")
+	}
+
+	// 2. Append returns and records persistence errors when parent path is a file.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := &History{path: filepath.Join(blocker, "prompt.jsonl")}
+	if err := bad.Append("hello"); err == nil {
+		t.Fatal("expected Append to return error when directory creation fails")
+	}
+	if bad.Err() == nil {
+		t.Fatal("expected History.Err() to record Append error")
 	}
 }

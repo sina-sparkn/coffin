@@ -87,6 +87,41 @@ func LogDir() string {
 	return filepath.Join(base, "coffin", "logs")
 }
 
+// CheckLogWritable verifies whether ACP wire logging is enabled and writable.
+func CheckLogWritable() (status string, target string, err error) {
+	envPath := strings.TrimSpace(os.Getenv("COFFIN_LOG"))
+	switch strings.ToLower(envPath) {
+	case "off", "none", "0", "false":
+		return "disabled", "COFFIN_LOG=" + envPath, nil
+	}
+	dir := LogDir()
+	target = dir
+	if envPath != "" {
+		target = envPath
+		dir = filepath.Dir(envPath)
+	}
+	if dir == "" {
+		return "error", target, errors.New("unable to determine log directory")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "error", target, err
+	}
+	f, err := os.CreateTemp(dir, ".coffin-log-probe-*")
+	if err != nil {
+		return "error", target, err
+	}
+	name := f.Name()
+	closeErr := f.Close()
+	removeErr := os.Remove(name)
+	if closeErr != nil {
+		return "error", target, closeErr
+	}
+	if removeErr != nil {
+		return "error", target, removeErr
+	}
+	return "writable", target, nil
+}
+
 func (c *Client) openLog() error {
 	envPath := strings.TrimSpace(os.Getenv("COFFIN_LOG"))
 	switch strings.ToLower(envPath) {

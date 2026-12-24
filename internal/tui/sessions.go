@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -327,12 +325,26 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		if shellCmd == "" {
 			return m, nil
 		}
-		m.shellHist.Append(shellCmd)
+		var histNotice tea.Cmd
+		if err := m.shellHist.Append(shellCmd); err != nil {
+			histNotice = m.setNotice("shell history save failed: " + err.Error())
+		}
+		if s.shellCancel != nil {
+			s.shellCancel()
+		}
+		s.shellRunID++
+		runID := s.shellRunID
+		shellCtx, shellCancel := context.WithCancel(context.Background())
+		s.shellCancel = shellCancel
 		idx := len(s.blocks)
-		s.blocks = append(s.blocks, &block{kind: blockShell, cmd: shellCmd})
+		s.blocks = append(s.blocks, &block{kind: blockShell, cmd: shellCmd, shellRunning: true})
 		s.followBottom = true
 		m.refreshViewport(s)
-		return m, runShellCmd(s.id, idx, s.cwd, shellCmd)
+		shellCmdExec := runShellCmd(shellCtx, s.id, idx, runID, s.cwd, shellCmd, defaultShellTimeout, maxShellOutputBytes)
+		if histNotice != nil {
+			return m, tea.Batch(shellCmdExec, histNotice)
+		}
+		return m, shellCmdExec
 	}
 
 	if s.state != stateIdle {
@@ -352,7 +364,12 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	m.promptHist.Append(text)
+	var histNotice tea.Cmd
+	if err := m.promptHist.Append(text); err != nil {
+		histNotice = m.setNotice("prompt history save failed: " + err.Error())
+	} else {
+		m.clearNotice()
+	}
 	if m.db != nil && s.sessionPK != 0 {
 		_ = m.db.TouchSession(s.sessionPK, true)
 	}
@@ -364,17 +381,23 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 	m.resizeViewports()
 	s.blocks = append(s.blocks, &block{kind: blockUser, text: text})
 	s.followBottom = true
-	m.clearNotice()
 	m.refreshViewport(s)
 
 	turnCtx, turnCancel := context.WithCancel(context.Background())
 	s.turnCancel = turnCancel
 	sid := s.id
 	client := s.client
-	return m, tea.Batch(func() tea.Msg {
-		resp, err := client.SendPrompt(turnCtx, text)
-		return promptDoneMsg{sessionID: sid, stop: resp.StopReason, err: err}
-	}, m.ensureSpinner())
+	cmds := []tea.Cmd{
+		func() tea.Msg {
+			resp, err := client.SendPrompt(turnCtx, text)
+			return promptDoneMsg{sessionID: sid, stop: resp.StopReason, err: err}
+		},
+		m.ensureSpinner(),
+	}
+	if histNotice != nil {
+		cmds = append(cmds, histNotice)
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func deriveSessionTitle(prompt string) string {
@@ -433,27 +456,6 @@ func (m Model) exportConversation(rawPath string) (tea.Model, tea.Cmd) {
 		rel = resolved
 	}
 	return m, m.setNoticeKind(styles.BadgeKindSuccess, "exported "+rel)
-}
-
-func runShellCmd(sessionID, blockIdx int, cwd, command string) tea.Cmd {
-	return func() tea.Msg {
-		sh, flag := "sh", "-c"
-		if runtime.GOOS == "windows" {
-			sh, flag = "cmd", "/C"
-		}
-		cmd := exec.Command(sh, flag, command)
-		cmd.Dir = cwd
-		out, err := cmd.CombinedOutput()
-		code := 0
-		if err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
-				code = ee.ExitCode()
-			} else {
-				code = -1
-			}
-		}
-		return shellDoneMsg{sessionID: sessionID, blockIdx: blockIdx, output: string(out), exitCode: code}
-	}
 }
 
 func (m *Model) updateCompletions() {
@@ -591,6 +593,9 @@ func (m Model) closeActiveSession() (tea.Model, tea.Cmd) {
 	if s.turnCancel != nil {
 		s.turnCancel()
 	}
+	if s.shellCancel != nil {
+		s.shellCancel()
+	}
 	m.dropPermissionsForSession(s.id)
 	if s.client != nil {
 		s.client.Stop()
@@ -626,6 +631,9 @@ func (m *Model) stopAll() {
 	for _, s := range m.sessions {
 		if s.turnCancel != nil {
 			s.turnCancel()
+		}
+		if s.shellCancel != nil {
+			s.shellCancel()
 		}
 		if s.client != nil {
 			s.client.Stop()

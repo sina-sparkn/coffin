@@ -23,6 +23,7 @@ const (
 	maxLineBytes            = 10 * 1024 * 1024 // matches Toad's 10 MiB stdout limit
 	defaultTermMaxBuf       = 256 * 1024
 	maxStderrBuf            = 64 * 1024
+	maxConcurrentRequests   = 16
 	defaultHandshakeTimeout = 30 * time.Second
 )
 
@@ -62,6 +63,8 @@ type Client struct {
 	termSeq   int
 	terminals map[string]*managedTerminal
 
+	reqSem chan struct{}
+
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
@@ -83,6 +86,7 @@ func NewClient(projectRoot, agentName, command, resumeSessionID string) *Client 
 		stderrBuf:        &cappedBuffer{limit: maxStderrBuf},
 		toolCalls:        make(map[string]ToolCall),
 		terminals:        make(map[string]*managedTerminal),
+		reqSem:           make(chan struct{}, maxConcurrentRequests),
 		stopCh:           make(chan struct{}),
 		done:             make(chan struct{}),
 	}
@@ -327,8 +331,21 @@ func (c *Client) routeMessage(msg rpcMessage) {
 		c.handleIncoming(msg)
 		return
 	}
-	// Blocking RPC requests run concurrently so they never stall the reader loop.
-	go c.handleIncoming(msg)
+	// Run blocking RPC requests with a bounded worker semaphore so a misbehaving
+	// agent cannot spawn unbounded goroutines or stall the reader loop.
+	select {
+	case c.reqSem <- struct{}{}:
+		go func(m rpcMessage) {
+			defer func() { <-c.reqSem }()
+			c.handleIncoming(m)
+		}(msg)
+	default:
+		if len(msg.ID) > 0 {
+			c.reply(msg.ID, nil, &RPCError{Code: -32001, Message: "too many concurrent requests"})
+		} else {
+			c.logLine("[error]", "dropping incoming notification: worker limit reached")
+		}
+	}
 }
 
 func (c *Client) failPending(err error) {

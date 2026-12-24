@@ -25,14 +25,18 @@ const (
 )
 
 type block struct {
-	kind     blockKind
-	text     string
-	toolCall acp.ToolCall
-	cmd      string
-	exitCode *int
-	rendered string
-	renderW  int
-	renderS  string
+	kind           blockKind
+	text           string
+	toolCall       acp.ToolCall
+	cmd            string
+	exitCode       *int
+	shellRunning   bool
+	shellCancelled bool
+	shellTimedOut  bool
+	shellTruncated bool
+	rendered       string
+	renderW        int
+	renderS        string
 }
 
 func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, showThoughts, expandTools bool) string {
@@ -78,12 +82,22 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 
 	case blockShell:
 		badge := t.PromptShellIcon.Render() + " " + t.ToolParam.Render(b.cmd)
-		if b.exitCode != nil {
+		switch {
+		case b.shellRunning:
+			badge += " " + t.Badge(styles.BadgeKindInfo, "running")
+		case b.shellCancelled:
+			badge += " " + t.Badge(styles.BadgeKindWarn, "cancelled")
+		case b.shellTimedOut:
+			badge += " " + t.Badge(styles.BadgeKindError, "timed out")
+		case b.exitCode != nil:
 			if *b.exitCode == 0 {
 				badge += " " + t.Badge(styles.BadgeKindSuccess, "exit 0")
 			} else {
 				badge += " " + t.Badge(styles.BadgeKindError, fmt.Sprintf("exit %d", *b.exitCode))
 			}
+		}
+		if b.shellTruncated {
+			badge += " " + t.Badge(styles.BadgeKindSubtle, "truncated")
 		}
 		out := strings.TrimRight(b.text, "\n")
 		if out == "" {

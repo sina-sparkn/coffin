@@ -70,6 +70,8 @@ type session struct {
 	thinking     bool
 	busySince    time.Time
 	turnCancel   context.CancelFunc
+	shellCancel  context.CancelFunc
+	shellRunID   int
 	followBottom bool
 	vp           viewport.Model
 	renderedBody string
@@ -94,8 +96,12 @@ type modeSetMsg struct {
 type shellDoneMsg struct {
 	sessionID int
 	blockIdx  int
+	runID     int
 	output    string
 	exitCode  int
+	cancelled bool
+	timedOut  bool
+	truncated bool
 }
 type filesIndexedMsg struct {
 	cwd   string
