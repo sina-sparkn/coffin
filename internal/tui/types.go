@@ -58,7 +58,7 @@ type session struct {
 	state        sessState
 	blocks       []*block
 	nextBlockID  uint64
-	toolIndex    map[string]int
+	toolIndex    map[string]uint64
 	plan         []acp.PlanEntry
 	commands     []acp.AvailableCommand
 	modes        *acp.SessionModeState

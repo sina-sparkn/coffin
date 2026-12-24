@@ -40,12 +40,12 @@ func (m Model) launchSession(a agents.Agent, resumeID string, sessionPK int64, t
 		cwd:          cwd,
 		state:        stateConnecting,
 		busySince:    time.Now(),
-		toolIndex:    make(map[string]int),
+		toolIndex:    make(map[string]uint64),
 		terminals:    make(map[string]string),
 		followBottom: true,
 		vp:           vp,
 	}
-	s.blocks = append(s.blocks, &block{
+	s.appendBlock(&block{
 		kind: blockSystem,
 		text: fmt.Sprintf("Connecting to %s (%s) in %s…", a.Name, a.Command, cwd),
 	})
@@ -59,7 +59,7 @@ func (m Model) launchSession(a agents.Agent, resumeID string, sessionPK int64, t
 	if err := c.Start(); err != nil {
 		s.state = stateExited
 		s.busySince = time.Time{}
-		s.blocks = append(s.blocks, &block{kind: blockError, text: err.Error()})
+		s.appendBlock(&block{kind: blockError, text: err.Error()})
 		m.refreshViewport(s)
 		return m, nil
 	}
@@ -108,14 +108,14 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 	case acp.EventUserChunk:
 		s.streaming = false
 		s.thinking = false
-		s.blocks = append(s.blocks, &block{kind: blockUser, text: ev.Text})
+		s.appendBlock(&block{kind: blockUser, text: ev.Text})
 
 	case acp.EventThoughtChunk:
 		s.streaming = false
 		if s.thinking && len(s.blocks) > 0 && s.blocks[len(s.blocks)-1].kind == blockThought {
 			s.blocks[len(s.blocks)-1].text += ev.Text
 		} else {
-			s.blocks = append(s.blocks, &block{kind: blockThought, text: ev.Text})
+			s.appendBlock(&block{kind: blockThought, text: ev.Text})
 			s.thinking = true
 		}
 
@@ -124,19 +124,21 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		if s.streaming && len(s.blocks) > 0 && s.blocks[len(s.blocks)-1].kind == blockAgent {
 			s.blocks[len(s.blocks)-1].text += ev.Text
 		} else {
-			s.blocks = append(s.blocks, &block{kind: blockAgent, text: ev.Text})
+			s.appendBlock(&block{kind: blockAgent, text: ev.Text})
 			s.streaming = true
 		}
 
 	case acp.EventToolCall, acp.EventToolCallUpdate:
 		s.streaming = false
 		s.thinking = false
-		if idx, ok := s.toolIndex[ev.ToolCall.ToolCallID]; ok {
-			s.blocks[idx].toolCall = ev.ToolCall
-		} else {
-			s.toolIndex[ev.ToolCall.ToolCallID] = len(s.blocks)
-			s.blocks = append(s.blocks, &block{kind: blockTool, toolCall: ev.ToolCall})
+		if bid, ok := s.toolIndex[ev.ToolCall.ToolCallID]; ok {
+			if existing := s.findBlockByID(bid); existing != nil {
+				existing.toolCall = ev.ToolCall
+				break
+			}
 		}
+		blk := s.appendBlock(&block{kind: blockTool, toolCall: ev.ToolCall})
+		s.toolIndex[ev.ToolCall.ToolCallID] = blk.id
 
 	case acp.EventPlan:
 		s.plan = ev.Plan
@@ -176,7 +178,7 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		s.terminals[ev.TermID] = fmt.Sprintf("%s (%s)", ev.TermCmd, status)
 
 	case acp.EventError:
-		s.blocks = append(s.blocks, &block{kind: blockError, text: ev.Err.Error()})
+		s.appendBlock(&block{kind: blockError, text: ev.Err.Error()})
 		if s.state == stateConnecting {
 			s.state = stateExited
 			s.busySince = time.Time{}
@@ -196,7 +198,7 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		if ev.Err != nil {
 			msg = "Agent exited: " + ev.Err.Error()
 		}
-		s.blocks = append(s.blocks, &block{kind: blockSystem, text: msg})
+		s.appendBlock(&block{kind: blockSystem, text: msg})
 		if s == m.activeSession() {
 			m.refreshViewport(s)
 		} else {
@@ -233,9 +235,9 @@ func (m Model) handlePromptDone(msg promptDoneMsg) (tea.Model, tea.Cmd) {
 	}
 	m.resizeViewports()
 	if msg.err != nil {
-		s.blocks = append(s.blocks, &block{kind: blockError, text: msg.err.Error()})
+		s.appendBlock(&block{kind: blockError, text: msg.err.Error()})
 	} else if msg.stop != "" && msg.stop != "end_turn" {
-		s.blocks = append(s.blocks, &block{kind: blockSystem, text: "turn ended: " + msg.stop})
+		s.appendBlock(&block{kind: blockSystem, text: "turn ended: " + msg.stop})
 	}
 	if s == m.activeSession() && m.mode == modeChat {
 		m.refreshViewport(s)
@@ -283,8 +285,7 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 			m.refreshViewport(s)
 			return m, m.setNoticeKind(styles.BadgeKindInfo, fmt.Sprintf("tool details expanded: %v", m.expandTools))
 		case "clear":
-			s.blocks = nil
-			s.toolIndex = make(map[string]int)
+			s.clearBlocks()
 			m.refreshViewport(s)
 			return m, nil
 		case "thoughts":
@@ -313,7 +314,7 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 				for _, md := range s.modes.AvailableModes {
 					names = append(names, md.ID)
 				}
-				s.blocks = append(s.blocks, &block{kind: blockSystem, text: "Modes: " + strings.Join(names, ", ") + " (current: " + s.currentMode + ")"})
+				s.appendBlock(&block{kind: blockSystem, text: "Modes: " + strings.Join(names, ", ") + " (current: " + s.currentMode + ")"})
 				m.refreshViewport(s)
 				return m, nil
 			}

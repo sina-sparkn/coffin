@@ -265,7 +265,7 @@ func TestEndToEndConversationFlowWithPipeClient(t *testing.T) {
 		title:        "mock",
 		cwd:          root,
 		state:        stateConnecting,
-		toolIndex:    make(map[string]int),
+		toolIndex:    make(map[string]uint64),
 		terminals:    make(map[string]string),
 		followBottom: true,
 		vp:           viewport.New(viewport.WithWidth(60), viewport.WithHeight(15)),

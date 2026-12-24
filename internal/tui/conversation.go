@@ -60,6 +60,13 @@ func (s *session) findBlockByID(id uint64) *block {
 	return nil
 }
 
+// clearBlocks drops all displayed conversation blocks without resetting
+// nextBlockID so previously issued block IDs are never reused.
+func (s *session) clearBlocks() {
+	s.blocks = nil
+	s.toolIndex = make(map[string]uint64)
+}
+
 func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, showThoughts, expandTools bool) string {
 	if width < 20 {
 		width = 20

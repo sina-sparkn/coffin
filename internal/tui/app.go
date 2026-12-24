@@ -160,7 +160,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.err != nil {
-			s.blocks = append(s.blocks, &block{kind: blockError, text: "set mode failed: " + msg.err.Error()})
+			s.appendBlock(&block{kind: blockError, text: "set mode failed: " + msg.err.Error()})
 			if s == m.activeSession() {
 				m.refreshViewport(s)
 			} else {

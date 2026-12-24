@@ -1,48 +1,54 @@
-# Coffin — Reliability & Production Hardening Report
+# Coffin — Final Reliability Pass & 1.0 Readiness Report
 
 **Date:** 2026-12-24  
 **Go toolchain:** `go version go1.27.5-X:nodwarf5 linux/amd64`
 
-## 1. Confirmed Bugs Fixed
+---
 
-1. **Shell result vs conversation block identity race** ([types.go](file:///home/sina/Projects/coffin/internal/tui/types.go), [conversation.go](file:///home/sina/Projects/coffin/internal/tui/conversation.go), [shell.go](file:///home/sina/Projects/coffin/internal/tui/shell.go), [sessions.go](file:///home/sina/Projects/coffin/internal/tui/sessions.go), [app.go](file:///home/sina/Projects/coffin/internal/tui/app.go))
-   - Replaced mutable slice index targeting (`blockIdx int`) with monotonic unique block IDs (`id uint64`, `appendBlock`, `findBlockByID`).
-   - `shellDoneMsg` validates `sessionID`, `blockID`, `b.kind == blockShell`, and `b.shellRunID == msg.runID` before mutating a block, and only clears `s.shellCancel` when `s.shellRunID == msg.runID`.
-2. **History persistence consistency & concurrency** ([db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
-   - Protected `History` with `sync.Mutex` (`Items()` returns a defensive copy).
-   - `Append()` now creates directories, opens, writes, verifies `n == len(payload)` (`io.ErrShortWrite`), and closes *before* appending to `h.items`, so failed writes can be retried cleanly without dedup masking them.
-   - `LoadHistory()` tracks malformed JSONL line counts in `h.lastErr` (preserving valid entries) and checks `sc.Err()` and `f.Close()`.
-3. **Database error propagation in TUI & store** ([navigation.go](file:///home/sina/Projects/coffin/internal/tui/navigation.go), [sessions.go](file:///home/sina/Projects/coffin/internal/tui/sessions.go), [db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
-   - Removed silent `_ = m.db.RenameSession/DeleteSession/TouchSession` ignores; kept in-memory state unchanged on failure and showed error notices instead of false success notices.
-   - `reloadSessionsList()` returns `error` so search/reload failures surface cleanly.
-   - `SearchSessions()` now propagates `json.Unmarshal` errors on corrupt `meta_json`.
-4. **Cross-platform shell execution & Windows Job Objects** ([shell_windows.go](file:///home/sina/Projects/coffin/internal/tui/shell_windows.go), [shell_unix.go](file:///home/sina/Projects/coffin/internal/tui/shell_unix.go), [shell.go](file:///home/sina/Projects/coffin/internal/tui/shell.go), [shell_test.go](file:///home/sina/Projects/coffin/internal/tui/shell_test.go))
-   - Implemented Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`) via `syscall.NewLazyDLL("kernel32.dll")` with zero new dependencies.
-   - Replaced Unix-only test commands (`head`, `tr`, `/dev/zero`, `sleep`) with a pure-Go self-invoking `TestMain` helper mode (`COFFIN_SHELL_HELPER=flood|sleep|pwd`).
-5. **Non-destructive logging diagnostics & expanded `coffin doctor`** ([lifecycle.go](file:///home/sina/Projects/coffin/internal/acp/lifecycle.go), [main.go](file:///home/sina/Projects/coffin/main.go), [app.go](file:///home/sina/Projects/coffin/internal/tui/app.go))
-   - `CheckLogWritable()` now checks existing configured files via non-destructive `O_WRONLY|O_APPEND`, rejects directories, and checks nearest existing ancestor directory without creating missing directories.
-   - `coffin doctor` reports Go runtime version, OS/arch, state dir permissions, TTY availability (`stdin`/`stdout`), `TERM`/`COLORTERM`/`NO_COLOR`, log writability, DB schema health (`CheckHealth()`), metadata-only session semantics, and installed agents.
-6. **Transactional database migrations & health check** ([db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
-   - Wrapped schema creation and `migrateSessions` inside a SQLite transaction (`Begin`/`Commit` with deferred `Rollback`).
-   - Added `DB.CheckHealth()` verifying connectivity and presence of required `archived` column.
+## 1. Issues Confirmed and Fixed
 
-## 2. Regression Tests Added
+1. **P1 — Windows Job Object assignment race** ([shell_windows.go](file:///home/sina/Projects/coffin/internal/tui/shell_windows.go), [shell.go](file:///home/sina/Projects/coffin/internal/tui/shell.go), [shell_unix.go](file:///home/sina/Projects/coffin/internal/tui/shell_unix.go))
+   - Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) is now created *before* spawning `cmd.exe`.
+   - Process is launched suspended (`CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT`) with inheritable stdout/stderr pipe (`StdOutput` + `StdErr`), parent read handle marked non-inheritable.
+   - Process handle is assigned to the Job Object *before* `ResumeThread`; partial initialization failures terminate the process and close all handles.
+   - Completion drains pipe output and terminates any remaining job members before closing `job` and `pi.Process`.
+2. **P1 — Legacy history silent loss on first append** ([db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
+   - `LoadHistory()` performs a one-time atomic migration/merge from the legacy unhashed path into the new hashed path (`writeHistoryAtomic` with temp file + `Sync()` + `Close()` + `os.Rename()`), writing a `.legacy-migrated` marker and leaving the legacy file untouched.
+   - Handles empty, missing, and malformed legacy entries without dropping valid entries.
+   - Deterministic merge prevents duplicates even when both files exist or migration is repeated.
+   - If migration fails, legacy entries remain visible in memory and `h.lastErr` records the failure so retry works cleanly.
+3. **P2 — Universal conversation block identity invariant** ([types.go](file:///home/sina/Projects/coffin/internal/tui/types.go), [conversation.go](file:///home/sina/Projects/coffin/internal/tui/conversation.go), [app.go](file:///home/sina/Projects/coffin/internal/tui/app.go), [sessions.go](file:///home/sina/Projects/coffin/internal/tui/sessions.go))
+   - Eliminated all 12 remaining direct `s.blocks = append(...)` sites; every block creation now routes through `s.appendBlock()`.
+   - Switched `s.toolIndex` from `map[string]int` to `map[string]uint64` (block IDs rather than mutable slice indexes).
+   - Added `s.clearBlocks()` preserving `s.nextBlockID` so IDs are never reused after `/clear`.
+4. **P2 — Uncertain history write/close duplicate prevention** ([db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
+   - Added backward-compatible optional `id` field on JSONL history entries (`{"id","text","at"}`).
+   - Tracks `uncertainID`/`uncertainText` when `Write()` completes bytes but `Close()` returns an error.
+   - On retry, checks whether `uncertainID` already landed on disk (`fileContainsEntryID`); if present, reconciles in-memory state and returns `nil` without writing a duplicate.
+5. **Cross-platform struct typo caught by compiler**
+   - Fixed `syscall.StartupInfo` field name `StdError` → `StdErr` in `internal/tui/shell_windows.go`.
 
-- `internal/tui/shell_test.go`: `TestShellCommandOutputCap`, `TestShellCommandWorkingDir`, `TestShellCommandTimeout`, `TestShellCommandCancellation`, `TestShellBlockStatusBadges`, `TestShellResultIdentityAfterClearAndSwitch`.
-- `internal/tui/db_errors_test.go`: `TestDatabaseErrorsPropagateInTUI`.
-- `internal/store/db_extra_test.go`: Retry-after-failed-append, malformed JSONL warning, `TestHistoryConcurrentAppendAndRead`, `TestCorruptDBAndCheckHealth`.
-- `internal/acp/reliability_test.go`: Expanded `TestCheckLogWritable` (non-destructive missing dir + directory target rejection), `TestRepeatedInitAndShutdown` (10 cycles), plus existing `TestIncomingRequestConcurrencyLimit`, `TestShutdownDuringActiveToolRequest`, `TestTerminalConcurrentLimit`, and `TestReadTextFileSizeCap`.
-- `internal/tui/layout_stress_test.go`: `TestOverlaysAndStatesFitAllSizes` (empty, loading, error, command palette, doctor at `80×24`..`160×50`) and `TestResizeWhileTypingPreservesInput`.
-- `tests/smoke_test.go`: Extended `TestCLISmoke/doctor` assertions (`runtime:`, `tty(in/out)=`, `schema ok`, `metadata only`, `loadSession`).
+## 2. Issues Investigated (No Regression Found)
+- Root confinement & dangling symlink rejection (`internal/acp/prompt.go`).
+- Bounded file reads via `io.LimitReader` on open descriptor (`internal/acp/fs_terminal.go`).
+- Atomic `writeTextFile` preserving file permissions (`internal/acp/fs_terminal.go`).
+- Atomic terminal slot reservation (`internal/acp/fs_terminal.go`).
+- Bounded `reqSem` incoming RPC request concurrency (`internal/acp/client.go`).
+- Transactional SQLite schema creation/migration + `DB.CheckHealth()` (`internal/store/db.go`).
+- Non-destructive `CheckLogWritable()` + expanded `coffin doctor` (`internal/acp/lifecycle.go`, `main.go`).
+- TUI database error propagation (`internal/tui/navigation.go`, `internal/tui/sessions.go`).
 
-## 3. Actual Verification Results
+## 3. New Regression Tests Added
+- [internal/store/db_extra_test.go](file:///home/sina/Projects/coffin/internal/store/db_extra_test.go): `TestLegacyHistoryMigrationAndMerge`, `TestHistoryCloseFailureRetryNoDuplicate`.
+- [internal/tui/shell_test.go](file:///home/sina/Projects/coffin/internal/tui/shell_test.go): `TestUniversalBlockIdentityInvariant`.
+- [internal/tui/shell_windows_test.go](file:///home/sina/Projects/coffin/internal/tui/shell_windows_test.go): `TestWindowsJobObjectCancelsTreeAndNormalCompletion` (`//go:build windows`).
 
-- **`./tests/run.sh`** (`go vet . ./internal/... ./tests/...` + `go test -race . ./internal/... ./tests/...`): **PASS**
-  - `coffin/internal/acp`: `ok` (`1.319s`)
-  - `coffin/internal/agents`: `ok` (cached)
-  - `coffin/internal/store`: `ok` (`1.101s`)
-  - `coffin/internal/styles`: `ok` (cached)
-  - `coffin/internal/tui`: `ok` (`5.417s`)
-  - `coffin/tests`: `ok` (`2.668s`)
-- **Cross-platform builds**: **PASS** (`linux/amd64`, `darwin/arm64`, `windows/amd64`, plus `GOOS=windows GOARCH=amd64 go test -c ./internal/tui`).
-- **Known limitation**: `go test ./...` fails only because `inspires/terminal-icons/tests/TestItems/foo.go` is an empty non-Go fixture inside the module root (`inspires/` is gitignored and intentionally left untouched; `./tests/run.sh` excludes it). Windows runtime execution of Job Objects was verified by cross-compilation only on this Linux host.
+## 4. Verification Status
+- `./tests/run.sh` (`go vet . ./internal/... ./tests/...` + `go test -race . ./internal/... ./tests/...`): **PASS** (`internal/tui` `5.706s`; `internal/acp`, `internal/agents`, `internal/store`, `internal/styles`, `tests` all `ok`).
+- **Cross-platform builds** (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`, and `GOOS=windows GOARCH=amd64 go test -c ./internal/tui`): **PASS** (`ALL 6 PLATFORM BUILDS + WINDOWS TEST BINARY OK`).
+
+## 5. Blocked by Environment / Known Limitations
+- **Native Windows runtime tests**: `TestWindowsJobObjectCancelsTreeAndNormalCompletion` cannot execute natively on this Linux host (cross-compilation verified only). Run `go test -v -race ./internal/tui` on a Windows machine before tagging final `v1.0.0`.
+- **Module-root `go test ./...`**: Still fails only due to the empty non-Go fixture `inspires/terminal-icons/tests/TestItems/foo.go` inside the gitignored `inspires/` directory (`./tests/run.sh` excludes it).
+- **Local conversation transcript storage**: SQLite stores session metadata only; resuming transcripts depends on agent ACP `loadSession`.
+- **Nerd Font dependency**: `internal/tui/icons.go` assumes a Nerd Font terminal.

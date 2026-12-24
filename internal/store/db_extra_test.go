@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -245,5 +246,115 @@ func TestCorruptDBAndCheckHealth(t *testing.T) {
 	defer okDB.Close()
 	if err := okDB.CheckHealth(); err != nil {
 		t.Fatalf("CheckHealth failed on fresh DB: %v", err)
+	}
+}
+
+func TestLegacyHistoryMigrationAndMerge(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+
+	proj := "/proj/legacy-migrate"
+	hashed, legacy := historyDirName(proj)
+	legacyFile := filepath.Join(stateDir, "coffin", "history", legacy, "prompt.jsonl")
+	newFile := filepath.Join(stateDir, "coffin", "history", hashed, "prompt.jsonl")
+	if err := os.MkdirAll(filepath.Dir(legacyFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyBody := strings.Join([]string{
+		`{"text":"old-1","at":"2026-01-01T00:00:00Z"}`,
+		`{malformed line`,
+		`{"text":"old-2","at":"2026-01-01T00:01:00Z"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(legacyFile, []byte(legacyBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Load migrates legacy entries, warns on malformed line, keeps legacy file intact.
+	h := LoadHistory(proj, "prompt")
+	if h.Err() == nil || !strings.Contains(h.Err().Error(), "malformed") {
+		t.Fatalf("expected malformed line warning, got %v", h.Err())
+	}
+	if got := h.Items(); len(got) != 2 || got[0] != "old-1" || got[1] != "old-2" {
+		t.Fatalf("expected legacy entries loaded, got %v", got)
+	}
+	if _, err := os.Stat(legacyFile); err != nil {
+		t.Fatalf("expected legacy file preserved intact: %v", err)
+	}
+
+	// 2. Append a new entry, then reload (simulating restart).
+	if err := h.Append("new-3"); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	reloaded := LoadHistory(proj, "prompt")
+	want := []string{"old-1", "old-2", "new-3"}
+	got := reloaded.Items()
+	if len(got) != len(want) {
+		t.Fatalf("lost history after restart: got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("entry[%d]: got %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	// 3. Re-loading must not duplicate entries even if marker is removed.
+	_ = os.Remove(newFile + ".legacy-migrated")
+	remerged := LoadHistory(proj, "prompt")
+	if len(remerged.Items()) != 3 {
+		t.Fatalf("expected no duplicates on repeated migration, got %v", remerged.Items())
+	}
+
+	// 4. Empty legacy file migrates cleanly with zero entries.
+	emptyProj := "/proj/legacy-empty"
+	_, emptyLegacy := historyDirName(emptyProj)
+	emptyFile := filepath.Join(stateDir, "coffin", "history", emptyLegacy, "prompt.jsonl")
+	if err := os.MkdirAll(filepath.Dir(emptyFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eh := LoadHistory(emptyProj, "prompt")
+	if eh.Err() != nil || len(eh.Items()) != 0 {
+		t.Fatalf("unexpected empty legacy migration result: items=%v err=%v", eh.Items(), eh.Err())
+	}
+}
+
+func TestHistoryCloseFailureRetryNoDuplicate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prompt.jsonl")
+	calls := 0
+	h := &History{
+		path: path,
+		appendFn: func(p string, payload []byte) (bool, error) {
+			calls++
+			// Simulate bytes reaching disk before Close() returns an error on attempt 1.
+			_, err := defaultAppendFile(p, payload)
+			if err != nil {
+				return false, err
+			}
+			if calls == 1 {
+				return true, errors.New("simulated close error")
+			}
+			return true, nil
+		},
+	}
+
+	if err := h.Append("critical-prompt"); err == nil {
+		t.Fatal("expected simulated close error on first append")
+	}
+	if len(h.Items()) != 0 {
+		t.Fatalf("expected in-memory history untouched on close error, got %v", h.Items())
+	}
+
+	// Retry must detect the entry ID already on disk and reconcile without writing a duplicate.
+	if err := h.Append("critical-prompt"); err != nil {
+		t.Fatalf("expected retry reconciliation to succeed: %v", err)
+	}
+	if got := h.Items(); len(got) != 1 || got[0] != "critical-prompt" {
+		t.Fatalf("unexpected reconciled history: %v", got)
+	}
+	entries, _, err := readHistoryFile(path)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected exactly 1 line on disk (no duplicate), got %d (err=%v)", len(entries), err)
 	}
 }

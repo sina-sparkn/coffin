@@ -3,8 +3,6 @@ package tui
 import (
 	"context"
 	"errors"
-	"os/exec"
-	"runtime"
 	"sync"
 	"time"
 
@@ -54,55 +52,21 @@ func runShellCmd(ctx context.Context, sessionID int, blockID uint64, runID int, 
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 
-		sh, flag := "sh", "-c"
-		if runtime.GOOS == "windows" {
-			sh, flag = "cmd", "/C"
-		}
-		cmd := exec.Command(sh, flag, command)
-		cmd.Dir = cwd
-		setShellProcessGroup(cmd)
-
 		buf := &shellBuffer{limit: maxBytes}
-		cmd.Stdout = buf
-		cmd.Stderr = buf
-
-		if err := cmd.Start(); err != nil {
+		code, startErr := execShellProcess(runCtx, cwd, command, buf)
+		if startErr != nil {
 			return shellDoneMsg{
 				sessionID: sessionID,
 				blockID:   blockID,
 				runID:     runID,
-				output:    err.Error(),
+				output:    startErr.Error(),
 				exitCode:  -1,
 			}
 		}
 
-		handle := attachShellHandle(cmd)
-		defer handle.close()
-
-		done := make(chan struct{})
-		go func() {
-			select {
-			case <-runCtx.Done():
-				handle.kill(cmd, done)
-			case <-done:
-			}
-		}()
-
-		err := cmd.Wait()
-		close(done)
-
 		out, truncated := buf.snapshot()
 		cancelled := errors.Is(ctx.Err(), context.Canceled)
 		timedOut := !cancelled && errors.Is(runCtx.Err(), context.DeadlineExceeded)
-		code := 0
-		if err != nil {
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				code = ee.ExitCode()
-			} else {
-				code = -1
-			}
-		}
 		return shellDoneMsg{
 			sessionID: sessionID,
 			blockID:   blockID,

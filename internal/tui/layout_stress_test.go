@@ -37,7 +37,7 @@ func makeTestSession(id int, title, agentName, cwd string, state sessState, w, h
 		currentMode: "code",
 		usageUsed:   42000,
 		usageSize:   100000,
-		toolIndex:   make(map[string]int),
+		toolIndex:   make(map[string]uint64),
 		terminals:   map[string]string{"terminal-1": "go test ./... (running)"},
 		plan: []acp.PlanEntry{
 			{Content: "Audit codebase and verify ACP lifecycle", Status: "completed"},

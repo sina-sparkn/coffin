@@ -3,6 +3,7 @@ package store
 
 import (
 	"bufio"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -307,12 +308,23 @@ func (d *DB) LatestSession(cwd string) (*Session, error) {
 	return &list[0], nil
 }
 
+// historyEntry matches Coffin's JSONL history format; ID is optional so legacy
+// {"text","at"} records remain fully compatible.
+type historyEntry struct {
+	ID   string `json:"id,omitempty"`
+	Text string `json:"text"`
+	At   string `json:"at,omitempty"`
+}
+
 // History persists prompt/shell entries per project as JSONL.
 type History struct {
-	mu      sync.Mutex
-	path    string
-	items   []string
-	lastErr error
+	mu            sync.Mutex
+	path          string
+	items         []string
+	lastErr       error
+	uncertainID   string
+	uncertainText string
+	appendFn      func(path string, payload []byte) (wrote bool, err error)
 }
 
 func historyDirName(projectRoot string) (hashed, legacy string) {
@@ -323,54 +335,257 @@ func historyDirName(projectRoot string) (hashed, legacy string) {
 	return hashed, legacy
 }
 
-func LoadHistory(projectRoot, kind string) *History {
-	hashed, legacy := historyDirName(projectRoot)
-	base := filepath.Join(StateDir(), "history")
-	path := filepath.Join(base, hashed, kind+".jsonl")
-	readPath := path
-	if _, err := os.Stat(readPath); err != nil {
-		// Fall back read-only to legacy unhashed path if present.
-		alt := filepath.Join(base, legacy, kind+".jsonl")
-		if _, err2 := os.Stat(alt); err2 == nil {
-			readPath = alt
-		}
-	}
-	h := &History{path: path}
-	f, err := os.Open(readPath)
+func readHistoryFile(path string) ([]historyEntry, int, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			h.lastErr = err
-		}
-		return h
+		return nil, 0, err
 	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	var entries []historyEntry
 	malformed := 0
 	for sc.Scan() {
 		raw := strings.TrimSpace(sc.Text())
 		if raw == "" {
 			continue
 		}
-		var entry struct {
-			Text string `json:"text"`
-		}
-		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		var e historyEntry
+		if err := json.Unmarshal([]byte(raw), &e); err != nil {
 			malformed++
 			continue
 		}
-		if entry.Text != "" {
-			h.items = append(h.items, entry.Text)
+		if e.Text != "" {
+			entries = append(entries, e)
 		}
 	}
 	scanErr := sc.Err()
 	closeErr := f.Close()
-	switch {
-	case scanErr != nil:
-		h.lastErr = scanErr
-	case closeErr != nil:
-		h.lastErr = closeErr
-	case malformed > 0:
-		h.lastErr = fmt.Errorf("%d malformed history line(s) skipped in %s", malformed, readPath)
+	if scanErr != nil {
+		return entries, malformed, scanErr
+	}
+	if closeErr != nil {
+		return entries, malformed, closeErr
+	}
+	return entries, malformed, nil
+}
+
+func mergeHistoryEntries(legacy, current []historyEntry) []historyEntry {
+	var out []historyEntry
+	seen := make(map[string]bool, len(legacy)+len(current))
+	add := func(e historyEntry) {
+		key := e.ID
+		if key == "" {
+			key = e.At + "\x00" + e.Text
+		}
+		if e.At == "" && e.ID == "" {
+			// Skip only consecutive duplicates when entries lack timestamps/IDs.
+			if len(out) > 0 && out[len(out)-1].Text == e.Text {
+				return
+			}
+		} else if seen[key] {
+			return
+		} else {
+			seen[key] = true
+		}
+		if len(out) > 0 && out[len(out)-1].Text == e.Text && out[len(out)-1].ID == e.ID {
+			return
+		}
+		out = append(out, e)
+	}
+	for _, e := range legacy {
+		add(e)
+	}
+	for _, e := range current {
+		add(e)
+	}
+	return out
+}
+
+func writeHistoryAtomic(path string, entries []historyEntry) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".coffin-hist-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	for _, e := range entries {
+		b, err := json.Marshal(e)
+		if err != nil {
+			_ = tmp.Close()
+			return err
+		}
+		line := append(b, '\n')
+		n, err := tmp.Write(line)
+		if err == nil && n != len(line) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func writeMarkerAtomic(path string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".coffin-marker-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_, err = tmp.WriteString(time.Now().UTC().Format(time.RFC3339) + "\n")
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func newEntryID() string {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
+}
+
+func fileContainsEntryID(path, id string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	entries, _, err := readHistoryFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].ID == id {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func defaultAppendFile(path string, payload []byte) (wrote bool, err error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return false, err
+	}
+	n, err := f.Write(payload)
+	if err == nil && n != len(payload) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		_ = f.Close()
+		return n > 0, err
+	}
+	if err := f.Close(); err != nil {
+		// Write completed before Close failed: caller must reconcile before retry.
+		return true, err
+	}
+	return true, nil
+}
+
+func LoadHistory(projectRoot, kind string) *History {
+	hashed, legacy := historyDirName(projectRoot)
+	base := filepath.Join(StateDir(), "history")
+	path := filepath.Join(base, hashed, kind+".jsonl")
+	legacyPath := filepath.Join(base, legacy, kind+".jsonl")
+	markerPath := path + ".legacy-migrated"
+
+	h := &History{path: path, appendFn: defaultAppendFile}
+
+	_, markerErr := os.Stat(markerPath)
+	migrated := markerErr == nil
+
+	var legacyEntries []historyEntry
+	legacyExists := false
+	legacyMalformed := 0
+	if !migrated {
+		if _, err := os.Stat(legacyPath); err == nil {
+			legacyExists = true
+			var readErr error
+			legacyEntries, legacyMalformed, readErr = readHistoryFile(legacyPath)
+			if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+				h.lastErr = readErr
+			}
+		}
+	}
+
+	curEntries, curMalformed, curErr := readHistoryFile(path)
+	if curErr != nil && !errors.Is(curErr, os.ErrNotExist) {
+		h.lastErr = curErr
+	}
+
+	var finalEntries []historyEntry
+	totalMalformed := curMalformed
+	if legacyExists {
+		totalMalformed += legacyMalformed
+		finalEntries = mergeHistoryEntries(legacyEntries, curEntries)
+		// Atomically migrate/merge into the new hashed file without destroying legacyPath.
+		if len(finalEntries) > 0 {
+			if err := writeHistoryAtomic(path, finalEntries); err != nil {
+				if h.lastErr == nil {
+					h.lastErr = fmt.Errorf("legacy history migration failed: %w", err)
+				}
+			} else if err := writeMarkerAtomic(markerPath); err != nil && h.lastErr == nil {
+				h.lastErr = fmt.Errorf("legacy history marker failed: %w", err)
+			}
+		} else if legacyMalformed == 0 && curErr != nil && errors.Is(curErr, os.ErrNotExist) {
+			// Empty legacy file: mark migrated without creating an unnecessary empty file.
+			if err := os.MkdirAll(filepath.Dir(markerPath), 0o700); err == nil {
+				_ = writeMarkerAtomic(markerPath)
+			}
+		}
+	} else {
+		finalEntries = curEntries
+	}
+
+	for _, e := range finalEntries {
+		h.items = append(h.items, e.Text)
+	}
+	if h.lastErr == nil && totalMalformed > 0 {
+		h.lastErr = fmt.Errorf("%d malformed history line(s) skipped", totalMalformed)
 	}
 	return h
 }
@@ -385,40 +600,53 @@ func (h *History) Append(text string) error {
 	if len(h.items) > 0 && h.items[len(h.items)-1] == text {
 		return nil
 	}
-	b, err := json.Marshal(struct {
-		Text string `json:"text"`
-		At   string `json:"at"`
-	}{Text: text, At: time.Now().UTC().Format(time.RFC3339)})
+
+	// If a previous write completed bytes before Close() failed, reconcile by
+	// checking whether the entry ID already landed on disk before rewriting.
+	entryID := newEntryID()
+	if h.uncertainID != "" && h.uncertainText == text {
+		found, err := fileContainsEntryID(h.path, h.uncertainID)
+		if err != nil {
+			h.lastErr = err
+			return err
+		}
+		if found {
+			h.items = append(h.items, text)
+			h.uncertainID = ""
+			h.uncertainText = ""
+			h.lastErr = nil
+			return nil
+		}
+		entryID = h.uncertainID
+	}
+
+	b, err := json.Marshal(historyEntry{
+		ID:   entryID,
+		Text: text,
+		At:   time.Now().UTC().Format(time.RFC3339),
+	})
 	if err != nil {
 		h.lastErr = err
 		return err
 	}
 	payload := append(b, '\n')
-	if err := os.MkdirAll(filepath.Dir(h.path), 0o700); err != nil {
-		h.lastErr = err
-		return err
+	fn := h.appendFn
+	if fn == nil {
+		fn = defaultAppendFile
 	}
-	f, err := os.OpenFile(h.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	wrote, err := fn(h.path, payload)
 	if err != nil {
+		if wrote {
+			h.uncertainID = entryID
+			h.uncertainText = text
+		}
 		h.lastErr = err
 		return err
 	}
-	n, err := f.Write(payload)
-	if err == nil && n != len(payload) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
-		_ = f.Close()
-		h.lastErr = err
-		return err
-	}
-	if err := f.Close(); err != nil {
-		h.lastErr = err
-		return err
-	}
-	// Only update in-memory history after the disk write succeeds so failed
-	// entries are never masked by duplicate detection on retry.
+	// Only update in-memory history after the disk write & close succeed.
 	h.items = append(h.items, text)
+	h.uncertainID = ""
+	h.uncertainText = ""
 	h.lastErr = nil
 	return nil
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-rc1 — Final Reliability Pass
+
+### Fixed
+- **Windows Job Object suspended launch**: `internal/tui/shell_windows.go` now creates the Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) *before* launching `cmd.exe` with `CREATE_SUSPENDED`, assigns the suspended process to the job, and only then calls `ResumeThread` — eliminating the race where fast child processes could escape cancellation.
+- **Legacy history migration & idempotent writes**: `LoadHistory()` atomically migrates and deterministically merges legacy unhashed history into the new hashed path (writing a `.legacy-migrated` marker and leaving the legacy file untouched). `History.Append()` attaches an optional unique entry `id` and reconciles uncertain `Write`-succeeded/`Close`-failed attempts before retrying so duplicates are prevented.
+- **Universal conversation block identity**: Routed all remaining direct `s.blocks = append(...)` calls through `s.appendBlock()`, switched `s.toolIndex` to `map[string]uint64` (block IDs rather than slice indexes), and added `s.clearBlocks()` preserving `nextBlockID` so IDs are never reused after `/clear`.
+
 ## 0.2.1 — Reliability & Production Hardening
 
 ### Fixed

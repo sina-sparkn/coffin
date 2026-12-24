@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/bubbles/v2/viewport"
+	"coffin/internal/acp"
 	"coffin/internal/styles"
 )
 
@@ -140,7 +141,7 @@ func TestShellResultIdentityAfterClearAndSwitch(t *testing.T) {
 		title:        "One",
 		cwd:          root,
 		state:        stateIdle,
-		toolIndex:    make(map[string]int),
+		toolIndex:    make(map[string]uint64),
 		terminals:    make(map[string]string),
 		followBottom: true,
 		vp:           viewport.New(viewport.WithWidth(60), viewport.WithHeight(15)),
@@ -150,7 +151,7 @@ func TestShellResultIdentityAfterClearAndSwitch(t *testing.T) {
 		title:        "Two",
 		cwd:          root,
 		state:        stateIdle,
-		toolIndex:    make(map[string]int),
+		toolIndex:    make(map[string]uint64),
 		terminals:    make(map[string]string),
 		followBottom: true,
 		vp:           viewport.New(viewport.WithWidth(60), viewport.WithHeight(15)),
@@ -164,8 +165,7 @@ func TestShellResultIdentityAfterClearAndSwitch(t *testing.T) {
 	s1.shellRunID = 1
 
 	// User clears conversation and creates a new block at index 0.
-	s1.blocks = nil
-	s1.toolIndex = make(map[string]int)
+	s1.clearBlocks()
 	newUserBlk := s1.appendBlock(&block{kind: blockUser, text: "brand new message"})
 
 	// Stale completion from old command arrives targeting oldBlk.id.
@@ -216,4 +216,83 @@ func TestShellResultIdentityAfterClearAndSwitch(t *testing.T) {
 
 	// Simulate key /clear while running doesn't panic.
 	_ = tea.KeyPressMsg{}
+}
+
+func TestUniversalBlockIdentityInvariant(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	m := New(Options{CWD: root})
+	m.width = 100
+	m.height = 30
+
+	s := &session{
+		id:           1,
+		title:        "IDs",
+		cwd:          root,
+		client:       acp.NewClient(root, "test", "", ""),
+		state:        stateIdle,
+		toolIndex:    make(map[string]uint64),
+		terminals:    make(map[string]string),
+		followBottom: true,
+		vp:           viewport.New(viewport.WithWidth(60), viewport.WithHeight(15)),
+	}
+	m.sessions = []*session{s}
+	m.mode = modeChat
+
+	// Emit every ACP event kind that creates blocks.
+	events := []struct {
+		ev  acp.Event
+	}{
+		{acp.Event{Kind: acp.EventUserChunk, Text: "u"}},
+		{acp.Event{Kind: acp.EventThoughtChunk, Text: "t"}},
+		{acp.Event{Kind: acp.EventAgentChunk, Text: "a"}},
+		{acp.Event{Kind: acp.EventToolCall, ToolCall: acp.ToolCall{ToolCallID: "tc-1", Title: "Read", Status: "in_progress"}}},
+		{acp.Event{Kind: acp.EventError, Err: fmt.Errorf("boom")}},
+	}
+	for _, item := range events {
+		next, _ := m.handleACPEvent(1, item.ev)
+		m = next.(Model)
+	}
+
+	// Capture tool block ID and confirm tool_call_update preserves it.
+	toolBID := s.toolIndex["tc-1"]
+	if toolBID == 0 {
+		t.Fatal("expected tool block to have non-zero ID")
+	}
+	next, _ := m.handleACPEvent(1, acp.Event{
+		Kind:     acp.EventToolCallUpdate,
+		ToolCall: acp.ToolCall{ToolCallID: "tc-1", Title: "Read", Status: "completed"},
+	})
+	m = next.(Model)
+	if s.toolIndex["tc-1"] != toolBID {
+		t.Fatalf("expected tool update to preserve block ID %d, got %d", toolBID, s.toolIndex["tc-1"])
+	}
+
+	// Trigger promptDoneMsg error & exit event blocks.
+	next, _ = m.handlePromptDone(promptDoneMsg{sessionID: 1, err: fmt.Errorf("turn err")})
+	m = next.(Model)
+	next, _ = m.handleACPEvent(1, acp.Event{Kind: acp.EventExit})
+	m = next.(Model)
+
+	seen := make(map[uint64]bool)
+	var maxID uint64
+	for i, b := range s.blocks {
+		if b.id == 0 {
+			t.Fatalf("block[%d] (kind=%d) has zero ID", i, b.kind)
+		}
+		if seen[b.id] {
+			t.Fatalf("duplicate block ID %d at index %d", b.id, i)
+		}
+		seen[b.id] = true
+		if b.id > maxID {
+			maxID = b.id
+		}
+	}
+
+	// Clear must NOT reuse previously issued IDs.
+	s.clearBlocks()
+	fresh := s.appendBlock(&block{kind: blockUser, text: "after clear"})
+	if fresh.id <= maxID {
+		t.Fatalf("block ID reused after clear: got %d, previous max=%d", fresh.id, maxID)
+	}
 }

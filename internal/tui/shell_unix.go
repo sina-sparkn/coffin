@@ -3,26 +3,45 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"os/exec"
 	"syscall"
 	"time"
 )
 
-type shellHandle struct{}
-
-func setShellProcessGroup(cmd *exec.Cmd) {
+func execShellProcess(runCtx context.Context, cwd, command string, buf *shellBuffer) (int, error) {
+	cmd := exec.Command("sh", "-c", command)
+	cmd.Dir = cwd
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
 
-func attachShellHandle(_ *exec.Cmd) *shellHandle {
-	return &shellHandle{}
-}
+	if err := cmd.Start(); err != nil {
+		return -1, err
+	}
 
-func (h *shellHandle) kill(cmd *exec.Cmd, exited <-chan struct{}) {
-	killShellProcessGroup(cmd, exited)
-}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-runCtx.Done():
+			killShellProcessGroup(cmd, done)
+		case <-done:
+		}
+	}()
 
-func (h *shellHandle) close() {}
+	err := cmd.Wait()
+	close(done)
+
+	if err == nil {
+		return 0, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), nil
+	}
+	return -1, nil
+}
 
 func killShellProcessGroup(cmd *exec.Cmd, exited <-chan struct{}) {
 	if cmd == nil || cmd.Process == nil {

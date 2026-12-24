@@ -3,8 +3,10 @@
 package tui
 
 import (
-	"os/exec"
-	"sync"
+	"context"
+	"fmt"
+	"io"
+	"os"
 	"syscall"
 	"unsafe"
 )
@@ -12,8 +14,10 @@ import (
 const (
 	jobObjectExtendedLimitInformation = 9
 	jobObjectLimitKillOnJobClose        = 0x2000
-	processSetQuota                     = 0x0100
-	processTerminate                    = 0x0001
+	createSuspended                     = 0x00000004
+	createUnicodeEnvironment            = 0x00000400
+	handleFlagInherit                   = 0x00000001
+	startfUseStdHandles                 = 0x00000100
 )
 
 var (
@@ -22,6 +26,8 @@ var (
 	procSetInformationJobObject  = kernel32.NewProc("SetInformationJobObject")
 	procAssignProcessToJobObject = kernel32.NewProc("AssignProcessToJobObject")
 	procTerminateJobObject       = kernel32.NewProc("TerminateJobObject")
+	procResumeThread             = kernel32.NewProc("ResumeThread")
+	procSetHandleInformation     = kernel32.NewProc("SetHandleInformation")
 )
 
 type jobObjectBasicLimitInformation struct {
@@ -54,30 +60,17 @@ type jobObjectExtendedLimitInformationStruct struct {
 	peakJobMemoryUsed     uintptr
 }
 
-// shellHandle owns a Windows Job Object configured with KILL_ON_JOB_CLOSE so
-// terminating a shell command cleans up all descendant processes as well.
-type shellHandle struct {
-	mu  sync.Mutex
-	job syscall.Handle
-}
-
-func setShellProcessGroup(_ *exec.Cmd) {}
-
-func attachShellHandle(cmd *exec.Cmd) *shellHandle {
-	h := &shellHandle{}
-	if cmd == nil || cmd.Process == nil {
-		return h
-	}
-	job, _, _ := procCreateJobObjectW.Call(0, 0)
+func createKillOnCloseJob() (syscall.Handle, error) {
+	job, _, err := procCreateJobObjectW.Call(0, 0)
 	if job == 0 {
-		return h
+		return 0, fmt.Errorf("CreateJobObjectW: %w", err)
 	}
 	info := jobObjectExtendedLimitInformationStruct{
 		basicLimitInformation: jobObjectBasicLimitInformation{
 			limitFlags: jobObjectLimitKillOnJobClose,
 		},
 	}
-	r1, _, _ := procSetInformationJobObject.Call(
+	r1, _, err := procSetInformationJobObject.Call(
 		job,
 		jobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&info)),
@@ -85,47 +78,128 @@ func attachShellHandle(cmd *exec.Cmd) *shellHandle {
 	)
 	if r1 == 0 {
 		_ = syscall.CloseHandle(syscall.Handle(job))
-		return h
+		return 0, fmt.Errorf("SetInformationJobObject: %w", err)
 	}
-	proc, err := syscall.OpenProcess(processSetQuota|processTerminate, false, uint32(cmd.Process.Pid))
+	return syscall.Handle(job), nil
+}
+
+// execShellProcess creates a Job Object BEFORE spawning cmd.exe suspended,
+// assigns the suspended process to the job, and only then resumes execution.
+// This eliminates the race where fast child processes could escape the job.
+func execShellProcess(runCtx context.Context, cwd, command string, buf *shellBuffer) (int, error) {
+	job, err := createKillOnCloseJob()
 	if err != nil {
-		_ = syscall.CloseHandle(syscall.Handle(job))
-		return h
+		return -1, err
 	}
-	defer func() { _ = syscall.CloseHandle(proc) }()
-	assigned, _, _ := procAssignProcessToJobObject.Call(job, uintptr(proc))
-	if assigned == 0 {
-		_ = syscall.CloseHandle(syscall.Handle(job))
-		return h
-	}
-	h.job = syscall.Handle(job)
-	return h
-}
+	defer func() { _ = syscall.CloseHandle(job) }()
 
-func (h *shellHandle) kill(cmd *exec.Cmd, exited <-chan struct{}) {
-	select {
-	case <-exited:
-		return
-	default:
+	// Create an inheritable stdout/stderr pipe; mark the parent's read end
+	// non-inheritable so read reaches EOF once the process tree exits.
+	var readH, writeH syscall.Handle
+	sa := syscall.SecurityAttributes{
+		Length:        uint32(unsafe.Sizeof(syscall.SecurityAttributes{})),
+		InheritHandle: 1,
 	}
-	h.mu.Lock()
-	job := h.job
-	h.mu.Unlock()
-	if job != 0 {
+	if err := syscall.CreatePipe(&readH, &writeH, &sa, 0); err != nil {
+		return -1, err
+	}
+	if r1, _, callErr := procSetHandleInformation.Call(uintptr(readH), handleFlagInherit, 0); r1 == 0 {
+		_ = syscall.CloseHandle(readH)
+		_ = syscall.CloseHandle(writeH)
+		return -1, fmt.Errorf("SetHandleInformation: %w", callErr)
+	}
+
+	cmdLine, err := syscall.UTF16PtrFromString("cmd.exe /C " + command)
+	if err != nil {
+		_ = syscall.CloseHandle(readH)
+		_ = syscall.CloseHandle(writeH)
+		return -1, err
+	}
+	var cwdPtr *uint16
+	if cwd != "" {
+		cwdPtr, err = syscall.UTF16PtrFromString(cwd)
+		if err != nil {
+			_ = syscall.CloseHandle(readH)
+			_ = syscall.CloseHandle(writeH)
+			return -1, err
+		}
+	}
+
+	si := syscall.StartupInfo{
+		Cb:        uint32(unsafe.Sizeof(syscall.StartupInfo{})),
+		Flags:     startfUseStdHandles,
+		StdOutput: writeH,
+		StdErr:    writeH,
+	}
+	var pi syscall.ProcessInformation
+	if err := syscall.CreateProcess(
+		nil,
+		cmdLine,
+		nil,
+		nil,
+		true,
+		createSuspended|createUnicodeEnvironment,
+		nil,
+		cwdPtr,
+		&si,
+		&pi,
+	); err != nil {
+		_ = syscall.CloseHandle(readH)
+		_ = syscall.CloseHandle(writeH)
+		return -1, err
+	}
+
+	// Parent no longer needs the write end of the pipe.
+	_ = syscall.CloseHandle(writeH)
+
+	// Assign the suspended process to the Job Object BEFORE resuming it.
+	if r1, _, callErr := procAssignProcessToJobObject.Call(uintptr(job), uintptr(pi.Process)); r1 == 0 {
+		_ = syscall.TerminateProcess(pi.Process, 1)
+		_ = syscall.CloseHandle(pi.Thread)
+		_ = syscall.CloseHandle(pi.Process)
+		_ = syscall.CloseHandle(readH)
+		return -1, fmt.Errorf("AssignProcessToJobObject: %w", callErr)
+	}
+
+	// Resume execution only after job assignment succeeded.
+	if r1, _, callErr := procResumeThread.Call(uintptr(pi.Thread)); r1 == ^uintptr(0) {
 		_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
-		return
+		_ = syscall.CloseHandle(pi.Thread)
+		_ = syscall.CloseHandle(pi.Process)
+		_ = syscall.CloseHandle(readH)
+		return -1, fmt.Errorf("ResumeThread: %w", callErr)
 	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
-}
+	_ = syscall.CloseHandle(pi.Thread)
+	defer func() { _ = syscall.CloseHandle(pi.Process) }()
 
-func (h *shellHandle) close() {
-	h.mu.Lock()
-	job := h.job
-	h.job = 0
-	h.mu.Unlock()
-	if job != 0 {
-		_ = syscall.CloseHandle(job)
+	// Drain pipe output into the bounded buffer.
+	readFile := os.NewFile(uintptr(readH), "coffin-shell-stdout")
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		defer func() { _ = readFile.Close() }()
+		_, _ = io.Copy(buf, readFile)
+	}()
+
+	waitDone := make(chan struct{})
+	go func() {
+		select {
+		case <-runCtx.Done():
+			_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
+		case <-waitDone:
+		}
+	}()
+
+	_, _ = syscall.WaitForSingleObject(pi.Process, syscall.INFINITE)
+	close(waitDone)
+
+	// Ensure any surviving descendants are terminated before returning.
+	_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
+	<-drainDone
+
+	var exitCode uint32
+	if err := syscall.GetExitCodeProcess(pi.Process, &exitCode); err != nil {
+		return -1, nil
 	}
+	return int(exitCode), nil
 }

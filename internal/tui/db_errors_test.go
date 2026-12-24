@@ -33,7 +33,7 @@ func TestDatabaseErrorsPropagateInTUI(t *testing.T) {
 		cwd:          t.TempDir(),
 		state:        stateIdle,
 		autoTitled:   true,
-		toolIndex:    make(map[string]int),
+		toolIndex:    make(map[string]uint64),
 		terminals:    make(map[string]string),
 		followBottom: true,
 		vp:           viewport.New(viewport.WithWidth(60), viewport.WithHeight(15)),
