@@ -21,6 +21,8 @@ type permRequest struct {
 	toolCall   acp.ToolCall
 	reply      chan acp.RequestPermissionOutcome
 	cursor     int
+	scroll     int
+	fullscreen bool
 }
 
 func modalBoxWidth(termW, desired int) int {
@@ -31,13 +33,40 @@ func modalBoxWidth(termW, desired int) int {
 }
 
 func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, height int) string {
-	boxW := modalBoxWidth(width, 96)
+	desired := 96
+	if p.fullscreen {
+		desired = max(20, width-2)
+	}
+	boxW := modalBoxWidth(width, desired)
 	innerW := max(12, boxW-6)
 
 	var lines []string
 	heading := t.BadgeWarn.Render("PERMISSION REQUIRED")
 	if queueLen > 1 {
 		heading += " " + t.BadgeSubtle.Render(fmt.Sprintf("1/%d", queueLen))
+	}
+
+	// Compute total +added −removed summary across all diffs in the request.
+	totalAdd, totalDel := 0, 0
+	var diffLines []string
+	for _, c := range p.toolCall.Content {
+		if c.Type == "diff" {
+			old := ""
+			if c.OldText != nil {
+				old = *c.OldText
+			}
+			a, d := diffStats(c.Path, old, c.NewText)
+			totalAdd += a
+			totalDel += d
+			diff := t.RenderDiff(c.Path, old, c.NewText, innerW)
+			diffLines = append(diffLines, strings.Split(diff, "\n")...)
+		}
+	}
+	if totalAdd > 0 || totalDel > 0 {
+		heading += " " + t.BadgeSubtle.Render(fmt.Sprintf("+%d −%d", totalAdd, totalDel))
+	}
+	if p.fullscreen {
+		heading += " " + t.BadgeInfo.Render("FULLSCREEN")
 	}
 	lines = append(lines, heading)
 
@@ -55,20 +84,17 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 	}
 	lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, innerW)))
 
-	hasDiff := false
-	for _, c := range p.toolCall.Content {
-		if c.Type == "diff" {
-			hasDiff = true
-			old := ""
-			if c.OldText != nil {
-				old = *c.OldText
-			}
-			diff := t.RenderDiff(c.Path, old, c.NewText, innerW)
-			lines = append(lines, limitLines(diff, max(4, height-16)))
-		}
+	// Reserve space for header, consequence note, options, footer, and box chrome.
+	reserved := len(lines) + len(p.opts) + 8
+	if p.fullscreen {
+		reserved = len(lines) + 5
 	}
-	if !hasDiff && len(p.toolCall.RawInput) > 0 {
-		// Sort keys deterministically so the dialog never flickers or reorders.
+	viewH := max(3, height-reserved)
+
+	var bodyLines []string
+	if len(diffLines) > 0 {
+		bodyLines = diffLines
+	} else if len(p.toolCall.RawInput) > 0 {
 		keys := make([]string, 0, len(p.toolCall.RawInput))
 		for k := range p.toolCall.RawInput {
 			keys = append(keys, k)
@@ -78,38 +104,56 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 		for _, k := range keys {
 			raw = append(raw, fmt.Sprintf("%s: %v", k, p.toolCall.RawInput[k]))
 		}
-		lines = append(lines, t.Subtle.Render(limitLines(wrapText(strings.Join(raw, "\n"), innerW), max(4, height-16))))
+		bodyLines = strings.Split(wrapText(strings.Join(raw, "\n"), innerW), "\n")
 	}
 
-	if len(p.opts) > p.cursor && p.cursor >= 0 {
-		if note := permissionConsequence(p.opts[p.cursor].Kind); note != "" {
-			lines = append(lines, "")
-			lines = append(lines, t.Muted.Render(styles.Truncate(note, innerW)))
+	scroll := p.scroll
+	maxScroll := max(0, len(bodyLines)-viewH)
+	if scroll > maxScroll {
+		scroll = maxScroll
+	}
+	if scroll < 0 {
+		scroll = 0
+	}
+	if len(bodyLines) > 0 {
+		end := min(len(bodyLines), scroll+viewH)
+		lines = append(lines, bodyLines[scroll:end]...)
+		if len(bodyLines) > viewH {
+			lines = append(lines, t.Muted.Render(fmt.Sprintf("lines %d–%d of %d (pgup/pgdn scroll · f full)", scroll+1, end, len(bodyLines))))
 		}
 	}
 
-	lines = append(lines, "")
-	for i, opt := range p.opts {
-		shortcut := permissionShortcut(opt.Kind)
-		prefix := "  "
-		label := styles.Truncate(opt.Name, max(8, innerW-10))
-		if shortcut != "" {
-			label = "[" + shortcut + "] " + label
-		}
-		if i == p.cursor {
-			btn := t.BadgePrimary
-			if strings.HasPrefix(opt.Kind, "allow") {
-				btn = t.BtnAllow
-			} else if strings.HasPrefix(opt.Kind, "reject") {
-				btn = t.BtnReject
+	if !p.fullscreen {
+		if len(p.opts) > p.cursor && p.cursor >= 0 {
+			if note := permissionConsequence(p.opts[p.cursor].Kind); note != "" {
+				lines = append(lines, t.Muted.Render(styles.Truncate(note, innerW)))
 			}
-			lines = append(lines, t.Key.Render(styles.Pointer+" ")+btn.Render(label))
-		} else {
-			lines = append(lines, prefix+t.Subtle.Render(label))
 		}
+
+		lines = append(lines, "")
+		for i, opt := range p.opts {
+			shortcut := permissionShortcut(opt.Kind)
+			prefix := "  "
+			label := styles.Truncate(opt.Name, max(8, innerW-10))
+			if shortcut != "" {
+				label = "[" + shortcut + "] " + label
+			}
+			if i == p.cursor {
+				btn := t.BadgePrimary
+				if strings.HasPrefix(opt.Kind, "allow") {
+					btn = t.BtnAllow
+				} else if strings.HasPrefix(opt.Kind, "reject") {
+					btn = t.BtnReject
+				}
+				lines = append(lines, t.Key.Render(styles.Pointer+" ")+btn.Render(label))
+			} else {
+				lines = append(lines, prefix+t.Subtle.Render(label))
+			}
+		}
+		lines = append(lines, t.Muted.Render(styles.Truncate("enter confirm • pgup/pgdn scroll • f full • a/A r/R • esc cancel", innerW)))
+	} else {
+		lines = append(lines, t.Muted.Render(styles.Truncate("pgup/pgdn scroll • f exit full • a/A allow • r/R reject • esc cancel", innerW)))
 	}
-	lines = append(lines, "")
-	lines = append(lines, t.Muted.Render(styles.Truncate("enter confirm • a/A allow once/always • r/R reject once/always • esc cancel", innerW)))
 
 	box := t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
@@ -163,7 +207,7 @@ func renderSessionsModal(
 	lines = append(lines, head)
 
 	filter.SetWidth(max(10, innerW-4))
-	lines = append(lines, t.FilterBox.Width(innerW).Render(filter.View()))
+	lines = append(lines, t.FilterBoxFocus.Width(innerW).Render(filter.View()))
 	lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, innerW)))
 
 	if renaming {
@@ -198,11 +242,18 @@ func renderSessionsModal(
 			agentText := fmt.Sprintf("%-12s", styles.Truncate(s.Agent, 12))
 			metaText := fmt.Sprintf("%2dp %s", s.PromptCount, ts)
 			if i == cursor {
-				row := t.Key.Render(styles.Pointer+" ") + titleText + " " + t.ToolTitle.Render(agentText) + " " + t.Muted.Render(metaText)
 				if s.ID == confirmDeleteID {
-					lines = append(lines, t.BadgeError.Width(innerW).Render(styles.Truncate(row, innerW)))
+					lines = append(lines, t.DangerRow(innerW,
+						styles.RowSeg{Text: titleText + " ", Bold: true},
+						styles.RowSeg{Text: agentText + " ", Bold: true},
+						styles.RowSeg{Text: metaText},
+					))
 				} else {
-					lines = append(lines, t.RowSelected.Width(innerW).Render(row))
+					lines = append(lines, t.SelectedRow(innerW,
+						styles.RowSeg{Text: titleText + " ", FG: t.FgBase, Bold: true},
+						styles.RowSeg{Text: agentText + " ", FG: t.Info, Bold: true},
+						styles.RowSeg{Text: metaText, FG: t.FgMuted},
+					))
 				}
 				if dir != "" {
 					lines = append(lines, "    "+t.Muted.Render(styles.Truncate(dir, max(8, innerW-4))))
@@ -211,6 +262,9 @@ func renderSessionsModal(
 				row := "  " + t.Subtle.Render(titleText) + " " + t.ToolTitle.Render(agentText) + " " + t.Muted.Render(metaText)
 				lines = append(lines, row)
 			}
+		}
+		if len(list) > maxRows {
+			lines = append(lines, t.Muted.Render(fmt.Sprintf("showing %d–%d of %d", start+1, end, len(list))))
 		}
 	}
 
@@ -229,7 +283,7 @@ func renderPaletteModal(t styles.Theme, filter textinput.Model, items []paletteA
 	var lines []string
 	lines = append(lines, t.BadgePrimary.Render("COMMAND PALETTE")+" "+t.Muted.Render("Jump anywhere"))
 	filter.SetWidth(max(10, innerW-4))
-	lines = append(lines, t.FilterBox.Width(innerW).Render(filter.View()))
+	lines = append(lines, t.FilterBoxFocus.Width(innerW).Render(filter.View()))
 	lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, innerW)))
 
 	if len(items) == 0 {
@@ -243,25 +297,133 @@ func renderPaletteModal(t styles.Theme, filter textinput.Model, items []paletteA
 		end := min(len(items), start+maxRows)
 		for i := start; i < end; i++ {
 			it := items[i]
-			keyBadge := ""
-			if it.key != "" {
-				keyBadge = t.Muted.Render(it.key)
-			}
-			keyW := lipgloss.Width(keyBadge)
+			keyW := lipgloss.Width(it.key)
 			titleW := max(10, innerW-keyW-6)
 			label := styles.Truncate(it.title+" — "+it.desc, titleW)
 			pad := max(1, innerW-lipgloss.Width(label)-keyW-2)
 			if i == cursor {
-				row := t.Key.Render(styles.Pointer+" ") + label + strings.Repeat(" ", pad) + keyBadge
-				lines = append(lines, t.RowSelected.Width(innerW).Render(row))
+				segs := []styles.RowSeg{
+					{Text: label + strings.Repeat(" ", pad), FG: t.FgBase, Bold: true},
+				}
+				if it.key != "" {
+					segs = append(segs, styles.RowSeg{Text: it.key, FG: t.Accent, Bold: true})
+				}
+				lines = append(lines, t.SelectedRow(innerW, segs...))
 			} else {
+				keyBadge := ""
+				if it.key != "" {
+					keyBadge = t.Muted.Render(it.key)
+				}
 				row := "  " + t.Subtle.Render(label) + strings.Repeat(" ", pad) + keyBadge
 				lines = append(lines, row)
 			}
 		}
+		if len(items) > maxRows {
+			lines = append(lines, t.Muted.Render(fmt.Sprintf("showing %d–%d of %d", start+1, end, len(items))))
+		}
 	}
 	lines = append(lines, "")
 	lines = append(lines, t.Muted.Render("↑/↓ move • enter run • esc close"))
+
+	box := t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
+	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
+}
+
+func renderPickerModal(t styles.Theme, kind pickerKind, filter textinput.Model, items []pickerOption, cursor, width, height int) string {
+	boxW := modalBoxWidth(width, 80)
+	innerW := max(12, boxW-6)
+
+	badge := "SELECT"
+	subtitle := "Choose an option"
+	switch kind {
+	case pickerModel:
+		badge = "MODELS"
+		subtitle = "Switch active agent model"
+	case pickerMode:
+		badge = "MODES"
+		subtitle = "Switch active session mode"
+	case pickerRename:
+		badge = "RENAME"
+		subtitle = "Rename current session"
+	}
+
+	var lines []string
+	lines = append(lines, t.BadgePrimary.Render(badge)+" "+t.Muted.Render(subtitle))
+	filter.SetWidth(max(10, innerW-4))
+	lines = append(lines, t.FilterBoxFocus.Width(innerW).Render(filter.View()))
+	if kind == pickerRename {
+		lines = append(lines, "")
+		lines = append(lines, t.Muted.Render("enter save • esc cancel"))
+		box := t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
+		return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
+	}
+	lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, innerW)))
+
+	if len(items) == 0 {
+		lines = append(lines, t.Muted.Render("No matching options."))
+	} else {
+		maxRows := max(4, min(14, height-12))
+		start := 0
+		if cursor >= maxRows {
+			start = cursor - maxRows + 1
+		}
+		end := min(len(items), start+maxRows)
+		for i := start; i < end; i++ {
+			it := items[i]
+			dot := "  "
+			if it.current {
+				dot = styles.DotReady + " "
+			}
+			curTag := ""
+			if it.current {
+				curTag = " [current]"
+			}
+			name := it.name
+			if name == "" {
+				name = it.id
+			}
+			idPart := ""
+			if it.id != "" && it.id != name {
+				idPart = "  " + it.id
+			}
+			descPart := ""
+			if it.desc != "" {
+				descPart = "  " + it.desc
+			}
+			avail := max(10, innerW-3)
+			head := styles.Truncate(dot+name+curTag, avail)
+			rem := max(0, avail-lipgloss.Width(head))
+			meta := ""
+			if rem > 4 {
+				meta = styles.Truncate(idPart+descPart, rem)
+			}
+			if i == cursor {
+				segs := []styles.RowSeg{
+					{Text: dot, FG: t.Success, Bold: true},
+					{Text: styles.Truncate(name+curTag, max(4, avail-lipgloss.Width(dot))), FG: t.FgBase, Bold: true},
+				}
+				if meta != "" {
+					segs = append(segs, styles.RowSeg{Text: meta, FG: t.FgMuted})
+				}
+				lines = append(lines, t.SelectedRow(innerW, segs...))
+			} else {
+				dotR := dot
+				if it.current {
+					dotR = t.IconSuccess.Render(dot)
+				}
+				nameSt := t.Subtle
+				if it.current {
+					nameSt = lipgloss.NewStyle().Foreground(t.FgBase).Bold(true)
+				}
+				lines = append(lines, "  "+dotR+nameSt.Render(styles.Truncate(name+curTag, max(4, avail-lipgloss.Width(dot))))+t.Muted.Render(meta))
+			}
+		}
+		if len(items) > maxRows {
+			lines = append(lines, t.Muted.Render(fmt.Sprintf("showing %d–%d of %d", start+1, end, len(items))))
+		}
+	}
+	lines = append(lines, "")
+	lines = append(lines, t.Muted.Render("↑/↓ move • enter select • esc close"))
 
 	box := t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
@@ -316,9 +478,53 @@ func renderHelpModal(t styles.Theme, width, height int) string {
 	}
 	lines = append(lines, "")
 	lines = append(lines, t.Muted.Render(styles.Truncate("Dirs focus: type filter • enter open • backspace up • esc/tab back", innerW)))
-	lines = append(lines, t.Muted.Render(styles.Truncate("Commands: /help /palette /new /sessions /rename /mode /tools /thoughts /copy /export /doctor /clear /close /quit", innerW)))
+	lines = append(lines, t.Muted.Render(styles.Truncate("Commands: /help /palette /new /sessions /rename /mode /model /tools /thoughts /copy /export /doctor /clear /close /quit", innerW)))
 	lines = append(lines, t.Muted.Render("esc / f1 / ctrl+g to close"))
 
+	box := t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
+	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
+}
+
+func renderTranscriptSearchModal(t styles.Theme, input textinput.Model, results []store.MessageSearchResult, cursor, width, height int) string {
+	boxW := modalBoxWidth(width, 96)
+	innerW := max(12, boxW-6)
+
+	var lines []string
+	lines = append(lines, t.BadgePrimary.Render("TRANSCRIPT SEARCH")+" "+t.BadgeSubtle.Render(fmt.Sprintf("%d matches", len(results))))
+	input.SetWidth(max(10, innerW-4))
+	lines = append(lines, t.FilterBox.Width(innerW).Render(input.View()))
+	lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, innerW)))
+
+	if len(results) == 0 {
+		lines = append(lines, t.Muted.Render("Type to search saved local transcripts…"))
+	} else {
+		maxRows := max(3, min(10, height-12))
+		start := 0
+		if cursor >= maxRows {
+			start = cursor - maxRows + 1
+		}
+		end := min(len(results), start+maxRows)
+		for i := start; i < end; i++ {
+			r := results[i]
+			snippet := strings.ReplaceAll(strings.TrimSpace(r.Content), "\n", " ")
+			head := styles.Truncate(r.SessionTitle+" ("+r.Role+")", max(10, innerW/3))
+			body := styles.Truncate(snippet, max(10, innerW-lipgloss.Width(head)-6))
+			line := head + " · " + body
+			if i == cursor {
+				lines = append(lines, t.SelectedRow(innerW,
+					styles.RowSeg{Text: head, FG: t.Secondary, Bold: true},
+					styles.RowSeg{Text: " · " + body, FG: t.FgBase},
+				))
+			} else {
+				lines = append(lines, "  "+t.Subtle.Render(line))
+			}
+		}
+		if len(results) > maxRows {
+			lines = append(lines, t.Muted.Render(fmt.Sprintf("showing %d–%d of %d", start+1, end, len(results))))
+		}
+	}
+	lines = append(lines, "")
+	lines = append(lines, t.Muted.Render("↑/↓ move • enter resume session • esc close"))
 	box := t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
 }

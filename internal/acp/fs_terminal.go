@@ -89,8 +89,26 @@ func (c *Client) writeTextFile(p FSWriteParams) error {
 		return err
 	}
 	perm := os.FileMode(0o644)
+	existed := false
+	oldContent := ""
 	if info, err := os.Stat(resolved); err == nil {
 		perm = info.Mode().Perm()
+		existed = true
+		if info.Size() <= maxReadFileBytes {
+			if f, oerr := os.Open(resolved); oerr == nil {
+				if data, rerr := readBounded(f, maxReadFileBytes, p.Path); rerr == nil {
+					oldContent = string(data)
+				}
+				_ = f.Close()
+			}
+		}
+	}
+	rel := p.Path
+	if r, rerr := filepath.Rel(c.ProjectRoot, resolved); rerr == nil {
+		rel = r
+	}
+	if c.OnBeforeWrite != nil {
+		c.OnBeforeWrite(rel, existed, oldContent, p.Content)
 	}
 	tmp, err := os.CreateTemp(dir, ".coffin-tmp-*")
 	if err != nil {
@@ -118,6 +136,15 @@ func (c *Client) writeTextFile(p FSWriteParams) error {
 		return err
 	}
 	cleanup = false
+	c.emit(Event{
+		Kind: EventFileWrite,
+		FileWrite: &FileWriteSnapshot{
+			Path:       rel,
+			Existed:    existed,
+			OldContent: oldContent,
+			NewContent: p.Content,
+		},
+	})
 	return nil
 }
 

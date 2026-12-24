@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.0 — Productivity, Themes & Visual Polish
+
+### Added
+- **Scrollable permission diff**: Added `pgup`/`pgdn` (and `ctrl+u`/`ctrl+d`) scrolling, `f` full-screen toggle, line range indicator (`lines X–Y of Z`), and `+N −M` summary counts in permission dialogs.
+- **Prompt queue**: Type and submit prompts while the agent is busy; queued bar displays above the composer with `alt+e` edit, `alt+d` drop, `/queue clear`, and automatic dispatch on clean turn completion.
+- **Attention signals**: Terminal bell (`\a`) and native Bubble Tea v2 desktop notifications (`tea.SendNotification`) when a background tab finishes or any session asks for permission (configurable in `config.json`).
+- **Saved local transcripts**: Added SQLite `messages` table (`SaveMessage`, `LoadMessages`, `SearchMessages`), automatic transcript restore on resume, and `/search <query>` modal across all saved sessions.
+- **Changes panel (`ctrl+y` / `/changes`)**: Tracks pre-write snapshots from ACP `fs/write_text_file` (`EventFileWrite`), lists touched files with `+N −M`, previews unified diffs, copies diffs (`c`), and reverts with confirmation (`r`, confined to project root; shell edits excluded).
+- **Search in conversation (`ctrl+f` / `/find`)**: Live inline search with `all`, `prompts`, `errors`, and `tools` filter cycling (`tab`) and jump navigation (`enter` / `shift+enter`).
+- **Config file (`internal/config/`)**: JSON config at `$XDG_CONFIG_HOME/coffin/config.json` for `default_agent`, `theme`, `sidebar_open`, `notifications`, and `keybindings`.
+- **Light, high-contrast & `NO_COLOR` themes**: Added `Light()`, `HighContrast()`, `COLORFGBG` auto-detection, and full `NO_COLOR` support in `internal/styles/themes.go`.
+
+### Changed (Visual Cleanup)
+- **Header**: Stops repeating directory, branch, mode, and context percentage when the info sidebar is open.
+- **Footer**: Simplified from 7 hints to 3 (`<contextual>`, `^k cmds`, `^g help`).
+- **Launcher**: Floats installed agents first and collapses missing agents under `▸ Not installed (N) · ^f toggle`.
+- **Tabs**: Distinct unread marker (`•`) separate from busy (`·`), asking (`?`), and exited (`×`), with overflow indicators (`‹ N more` / `N more ›`).
+- **Tool cards**: Collapse completed calls to one line and auto-expand failed calls (`ctrl+o` still expands globally).
+
 ## 1.0.0-rc1 — Final Reliability Pass
 
 ### Fixed

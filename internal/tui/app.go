@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"coffin/internal/acp"
 	"coffin/internal/agents"
+	"coffin/internal/config"
 	"coffin/internal/store"
 	"coffin/internal/styles"
 )
@@ -23,7 +24,11 @@ func New(opts Options) Model {
 	if cwd == "" {
 		cwd = "."
 	}
-	t := styles.Default()
+	cfg := config.Default()
+	if opts.Config != nil {
+		cfg = *opts.Config
+	}
+	t := styles.Resolve(cfg.Theme)
 
 	lf := textinput.New()
 	lf.Placeholder = "Search agents or type :command acp ..."
@@ -46,6 +51,21 @@ func New(opts Options) Model {
 	pf.Prompt = "> "
 	pf.SetStyles(t.TextInputStyles())
 
+	pkf := textinput.New()
+	pkf.Placeholder = "Filter…"
+	pkf.Prompt = "/ "
+	pkf.SetStyles(t.TextInputStyles())
+
+	cs := textinput.New()
+	cs.Placeholder = "Find in conversation…"
+	cs.Prompt = "/ "
+	cs.SetStyles(t.TextInputStyles())
+
+	ts := textinput.New()
+	ts.Placeholder = "Search saved transcripts…"
+	ts.Prompt = "? "
+	ts.SetStyles(t.TextInputStyles())
+
 	ta := textarea.New()
 	ta.Placeholder = "Ask the agent… (@file, /cmd, !shell)"
 	ta.Prompt = ""
@@ -62,30 +82,36 @@ func New(opts Options) Model {
 		spinner.WithStyle(t.Spinner),
 	)
 	m := Model{
-		theme:          t,
-		cwd:            cwd,
-		branch:         detectGitBranch(cwd),
-		db:             opts.DB,
-		promptHist:     store.LoadHistory(cwd, "prompt"),
-		shellHist:      store.LoadHistory(cwd, "shell"),
-		histIdx:        -1,
-		width:          100,
-		height:         30,
-		mode:           modeLauncher,
-		showThoughts:   true,
-		notice:         opts.Notice,
-		noticeKind:     styles.BadgeKindWarn,
-		spin:           sp,
-		catalog:        cat,
-		filteredAgents: agents.Filter(cat, avail, "", false),
-		agentAvail:     avail,
-		dirs:           newDirFinder(t, cwd),
-		launcherFilter: lf,
-		sessFilter:     sf,
-		sessRename:     sr,
-		paletteFilter:  pf,
-		input:          ta,
-		initialAgent:   opts.InitialAgent,
+		cfg:             cfg,
+		theme:           t,
+		cwd:             cwd,
+		branch:          detectGitBranch(cwd),
+		db:              opts.DB,
+		promptHist:      store.LoadHistory(cwd, "prompt"),
+		shellHist:       store.LoadHistory(cwd, "shell"),
+		histIdx:         -1,
+		width:           100,
+		height:          30,
+		mode:            modeLauncher,
+		sidebarOpen:     cfg.SidebarOpen,
+		showThoughts:    true,
+		notice:          opts.Notice,
+		noticeKind:      styles.BadgeKindWarn,
+		spin:            sp,
+		catalog:         cat,
+		filteredAgents:  agents.Filter(cat, avail, "", false),
+		agentAvail:      avail,
+		dirs:            newDirFinder(t, cwd),
+		launcherFilter:  lf,
+		sessFilter:      sf,
+		sessRename:      sr,
+		paletteFilter:   pf,
+		pickerFilter:    pkf,
+		convSearchInput: cs,
+		convSearchFilter: "all",
+		transcriptInput: ts,
+		input:           ta,
+		initialAgent:    opts.InitialAgent,
 	}
 	m.refreshLastSession()
 	m.ensureMarkdownRenderer()
@@ -171,6 +197,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		s.currentMode = msg.modeID
 		return m, m.setNoticeKind(styles.BadgeKindSuccess, "mode: "+msg.modeID)
 
+	case modelSetMsg:
+		s := m.findSession(msg.sessionID)
+		if s == nil {
+			return m, nil
+		}
+		if msg.err != nil {
+			s.appendBlock(&block{kind: blockError, text: "set model failed: " + msg.err.Error()})
+			if s == m.activeSession() {
+				m.refreshViewport(s)
+			} else {
+				s.dirty = true
+			}
+			return m, m.setNotice("model failed: " + msg.err.Error())
+		}
+		s.currentModel = msg.modelID
+		if s.models != nil {
+			s.models.CurrentModelID = msg.modelID
+		}
+		return m, m.setNoticeKind(styles.BadgeKindSuccess, "model: "+s.modelDisplayName())
+
 	case shellDoneMsg:
 		s := m.findSession(msg.sessionID)
 		if s == nil {
@@ -190,6 +236,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		b.shellCancelled = msg.cancelled
 		b.shellTimedOut = msg.timedOut
 		b.shellTruncated = msg.truncated
+		m.persistBlock(s, b)
 		if s == m.activeSession() {
 			m.refreshViewport(s)
 		} else {
@@ -211,7 +258,50 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case tea.MouseWheelMsg:
+		delta := 1
+		if msg.Button == tea.MouseWheelUp {
+			delta = -1
+		}
+		switch m.overlay {
+		case overlayPermission:
+			if len(m.permQueue) > 0 {
+				p := m.permQueue[0]
+				p.scroll = max(0, p.scroll+delta*3)
+			}
+			return m, nil
+		case overlayChanges:
+			m.changesScroll = max(0, m.changesScroll+delta*3)
+			return m, nil
+		case overlaySessions:
+			m.sessCursor = clampIndex(m.sessCursor+delta, len(m.savedSessions))
+			return m, nil
+		case overlayPalette:
+			m.paletteCursor = clampIndex(m.paletteCursor+delta, len(m.paletteMatches))
+			return m, nil
+		case overlayPicker:
+			m.pickerCursor = clampIndex(m.pickerCursor+delta, len(m.pickerMatches))
+			return m, nil
+		case overlayTranscriptSearch:
+			m.transcriptCursor = clampIndex(m.transcriptCursor+delta, len(m.transcriptResults))
+			return m, nil
+		}
+		if m.dirs.focused && m.overlay == overlayNone {
+			m.dirs.cursor = clampIndex(m.dirs.cursor+delta, len(m.dirs.filtered))
+			return m, nil
+		}
+		if m.mode == modeLauncher && m.overlay == overlayNone {
+			m.moveLauncherCursor(delta, false)
+			return m, nil
+		}
 		if m.mode == modeChat && m.overlay == overlayNone {
+			if m.slActive && len(m.slMatches) > 0 {
+				m.moveSlashCursor(delta)
+				return m, nil
+			}
+			if m.atActive && len(m.atMatches) > 0 {
+				m.moveAtCursor(delta)
+				return m, nil
+			}
 			if s := m.activeSession(); s != nil {
 				switch msg.Button {
 				case tea.MouseWheelUp:
@@ -223,6 +313,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						s.followBottom = true
 					}
 				}
+			}
+		}
+		return m, nil
+
+	case tea.MouseClickMsg:
+		if msg.Button == tea.MouseLeft && m.mode == modeChat && m.overlay == overlayNone {
+			if cmd, handled := m.handleCompletionClick(msg.X, msg.Y); handled {
+				return m, cmd
 			}
 		}
 		return m, nil
@@ -286,18 +384,72 @@ func (m *Model) ensureMarkdownRenderer() {
 	if m.md != nil && m.mdWidth == cw {
 		return
 	}
-	m.md = newMarkdownRenderer(cw)
+	m.md = newMarkdownRenderer(cw, m.theme.Name)
 	m.mdWidth = cw
 }
 
+const completionPopupMaxRows = 8
+
 func (m *Model) popupLines() int {
 	if m.atActive && len(m.atMatches) > 0 {
-		return len(m.atMatches) + 2
+		return min(completionPopupMaxRows, len(m.atMatches)) + 3
 	}
 	if m.slActive && len(m.slMatches) > 0 {
-		return min(8, len(m.slMatches)) + 2
+		return min(completionPopupMaxRows, len(m.slMatches)) + 3
 	}
 	return 0
+}
+
+func clampIndex(idx, length int) int {
+	if length <= 0 {
+		return 0
+	}
+	if idx < 0 {
+		return 0
+	}
+	if idx >= length {
+		return length - 1
+	}
+	return idx
+}
+
+func (m *Model) moveSlashCursor(delta int) {
+	n := len(m.slMatches)
+	if n == 0 {
+		m.slCursor, m.slOffset = 0, 0
+		return
+	}
+	m.slCursor = clampIndex(m.slCursor+delta, n)
+	m.slOffset = adjustScrollOffset(m.slCursor, m.slOffset, completionPopupMaxRows, n)
+}
+
+func (m *Model) moveAtCursor(delta int) {
+	n := len(m.atMatches)
+	if n == 0 {
+		m.atCursor, m.atOffset = 0, 0
+		return
+	}
+	m.atCursor = clampIndex(m.atCursor+delta, n)
+	m.atOffset = adjustScrollOffset(m.atCursor, m.atOffset, completionPopupMaxRows, n)
+}
+
+func adjustScrollOffset(cursor, offset, maxRows, total int) int {
+	if total <= maxRows {
+		return 0
+	}
+	if cursor < offset {
+		offset = cursor
+	} else if cursor >= offset+maxRows {
+		offset = cursor - maxRows + 1
+	}
+	maxOff := total - maxRows
+	if offset > maxOff {
+		offset = maxOff
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return offset
 }
 
 func (m *Model) composerInputHeight() int {
@@ -342,9 +494,16 @@ func (m *Model) chatWidth() int {
 }
 
 func (m *Model) chatHeight() int {
-	// header(1) + tabs(1) + rounded composer(border 2 + inputHeight) + footer(1) + popup
+	// header(1) + tabs(1) + rounded composer(border 2 + inputHeight) + footer(1) + popup + queue + search
+	extra := m.popupLines()
+	if s := m.activeSession(); s != nil && len(s.queue) > 0 {
+		extra++
+	}
+	if m.convSearchActive {
+		extra += 3
+	}
 	compH := m.composerInputHeight() + 2
-	return max(4, m.height-3-compH-m.popupLines())
+	return max(4, m.height-3-compH-extra)
 }
 
 func (m *Model) resizeViewports() {
@@ -419,8 +578,14 @@ func (m Model) View() tea.View {
 			m.width,
 			m.height,
 		)
+	case overlayChanges:
+		body = renderChangesModal(m.theme, m.activeSession(), m.changesCursor, m.changesScroll, m.changesConfirm, m.width, m.height)
+	case overlayTranscriptSearch:
+		body = renderTranscriptSearchModal(m.theme, m.transcriptInput, m.transcriptResults, m.transcriptCursor, m.width, m.height)
 	case overlayPalette:
 		body = renderPaletteModal(m.theme, m.paletteFilter, m.paletteMatches, m.paletteCursor, m.width, m.height)
+	case overlayPicker:
+		body = renderPickerModal(m.theme, m.pickerKind, m.pickerFilter, m.pickerMatches, m.pickerCursor, m.width, m.height)
 	case overlayDoctor:
 		body = renderDoctorModal(m.theme, m.diagnosticsRows(), m.width, m.height)
 	case overlayHelp:
@@ -473,11 +638,12 @@ func (m Model) diagnosticsRows() []string {
 	}
 	rows := []string{
 		fmt.Sprintf("Version:     coffin %s (ACP protocol v%d)", acp.Version, acp.ProtocolVersion),
+		fmt.Sprintf("Theme:       %s (config: %s)", m.theme.Name, config.Path()),
 		fmt.Sprintf("Terminal:    %dx%d (TERM=%s COLORTERM=%s NO_COLOR=%v)", m.width, m.height, termEnv, colorTerm, os.Getenv("NO_COLOR") != ""),
 		fmt.Sprintf("Agents:      %d/%d detected on PATH", ready, len(m.catalog)),
 		fmt.Sprintf("Database:    %s (%s)", dbStatus, store.StateDir()),
 		fmt.Sprintf("Logs:        %s", logLine),
-		fmt.Sprintf("Sessions:    %s", t.Muted.Render("metadata only; transcript restore requires agent loadSession")),
+		fmt.Sprintf("Sessions:    %s", t.Muted.Render("local transcript search enabled; agent resume uses loadSession")),
 		fmt.Sprintf("Active CWD:  %s", m.activeProjectRoot()),
 	}
 	if m.promptHist.Err() != nil {
@@ -495,6 +661,9 @@ func (m Model) diagnosticsRows() []string {
 			fmt.Sprintf("LoadSession: %v", s.client.Capabilities.LoadSession),
 			fmt.Sprintf("Mode:        %s", s.currentMode),
 		)
+		if model := s.modelDisplayName(); model != "" {
+			rows = append(rows, fmt.Sprintf("Model:       %s", model))
+		}
 	}
 	return rows
 }
@@ -524,23 +693,16 @@ func (m Model) shortcutBar() string {
 		return " " + t.Toast(kind, m.notice, max(8, m.width-2))
 	}
 	items := []string{}
+	ctxHint := t.KeyHint("enter", "open")
 	if len(m.sessions) > 0 {
-		items = append(items, t.KeyHint("esc", "chat"))
+		ctxHint = t.KeyHint("esc", "chat")
+	} else if m.lastSession != nil {
+		ctxHint = t.KeyHint("alt+r", "resume")
 	}
-	items = append(items,
-		t.KeyHint("enter", "open"),
-		t.KeyHint(":cmd", "custom"),
-		t.KeyHint("^f", "installed"),
-		t.KeyHint("tab", "files"),
-		t.KeyHint("^r", "sessions"),
-	)
-	if m.lastSession != nil && len(m.sessions) == 0 {
-		items = append(items, t.KeyHint("alt+r", "resume"))
-	}
-	items = append(items, t.KeyHint("^k", "cmds"), t.KeyHint("^g", "help"))
+	items = append(items, ctxHint, t.KeyHint("^k", "cmds"), t.KeyHint("^g", "help"))
 	bar := " " + strings.Join(items, t.Muted.Render(" · "))
 	if lipgloss.Width(bar) > m.width {
-		return " " + t.KeyHint("enter", "open") + t.Muted.Render(" · ") + t.KeyHint("^r", "sessions") + t.Muted.Render(" · ") + t.KeyHint("^g", "help")
+		return " " + t.KeyHint("^k", "cmds") + t.Muted.Render(" · ") + t.KeyHint("^g", "help")
 	}
 	return bar
 }

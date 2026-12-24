@@ -107,6 +107,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 		_ = conn.Close()
 		return nil, err
 	}
+	if err := migrateMessages(tx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		_ = conn.Close()
 		return nil, err

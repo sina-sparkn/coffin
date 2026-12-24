@@ -387,3 +387,58 @@ func TestTerminalLifecycle(t *testing.T) {
 		t.Fatal("expected error after terminalRelease")
 	}
 }
+
+func TestModelStateAndConfigOptionsParsing(t *testing.T) {
+	ev, ok := ParseSessionUpdate(json.RawMessage(`{"sessionUpdate":"current_model_update","currentModelId":"claude-sonnet-4"}`))
+	if !ok || ev.Kind != EventModel || ev.ModelID != "claude-sonnet-4" {
+		t.Fatalf("unexpected current_model_update event: ok=%v ev=%+v", ok, ev)
+	}
+
+	ev, ok = ParseSessionUpdate(json.RawMessage(`{
+		"sessionUpdate":"config_option_update",
+		"configOptions":[
+			{"id":"model","category":"model","type":"select","currentValue":"gemini-2.5-pro","options":[
+				{"value":"gemini-2.5-pro","name":"Gemini 2.5 Pro"},
+				{"value":"gemini-2.5-flash","name":"Gemini 2.5 Flash"}
+			]}
+		]
+	}`))
+	if !ok || ev.Kind != EventModels || ev.ModelID != "gemini-2.5-pro" || ev.ConfigID != "model" {
+		t.Fatalf("unexpected config_option_update event: ok=%v ev=%+v", ok, ev)
+	}
+	if got := ev.Models.ModelDisplayName("gemini-2.5-pro"); got != "Gemini 2.5 Pro" {
+		t.Fatalf("expected human-readable model name, got %q", got)
+	}
+	if got := ev.Models.ModelDisplayName("unknown-id"); got != "unknown-id" {
+		t.Fatalf("expected fallback to model id, got %q", got)
+	}
+
+	// Grouped options + boolean config option must decode without error.
+	var resp NewSessionResponse
+	raw := []byte(`{
+		"sessionId": "s-grp",
+		"configOptions": [
+			{"id":"thinking","type":"boolean","currentValue":true},
+			{"id":"mode","category":"mode","type":"select","currentValue":"code","options":[
+				{"value":"code","name":"Code"},{"value":"plan","name":"Plan"}
+			]},
+			{"id":"model","category":"model","type":"select","currentValue":"opus-4","options":[
+				{"group":"anthropic","name":"Anthropic","options":[
+					{"value":"opus-4","name":"Claude Opus 4"},
+					{"value":"sonnet-4","name":"Claude Sonnet 4"}
+				]}
+			]}
+		]
+	}`)
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("failed to decode mixed boolean+grouped configOptions: %v", err)
+	}
+	ms, mCfg := modelStateFromConfigOptions(resp.ConfigOptions)
+	if ms == nil || mCfg != "model" || len(ms.AvailableModels) != 2 || ms.ModelDisplayName("opus-4") != "Claude Opus 4" {
+		t.Fatalf("unexpected grouped model state: ms=%+v cfg=%q", ms, mCfg)
+	}
+	modes, modeCfg := modeStateFromConfigOptions(resp.ConfigOptions)
+	if modes == nil || modeCfg != "mode" || len(modes.AvailableModes) != 2 || modes.CurrentModeID != "code" {
+		t.Fatalf("unexpected configOptions mode state: modes=%+v cfg=%q", modes, modeCfg)
+	}
+}

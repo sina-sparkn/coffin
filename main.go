@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"coffin/internal/acp"
 	"coffin/internal/agents"
+	"coffin/internal/config"
 	"coffin/internal/store"
 	"coffin/internal/styles"
 	"coffin/internal/tui"
@@ -28,15 +29,23 @@ func main() {
 			if err != nil {
 				return err
 			}
+			cfg, cfgErr := config.Load("")
 			var initAgent *agents.Agent
-			if agentFlag != "" {
-				a, ok := agents.Find(agentFlag)
-				if !ok {
-					return fmt.Errorf("unknown agent %q (run 'coffin agents' to list)", agentFlag)
-				}
-				initAgent = &a
+			targetAgent := agentFlag
+			if targetAgent == "" {
+				targetAgent = cfg.DefaultAgent
 			}
-			return runTUI(cwd, initAgent)
+			if targetAgent != "" {
+				a, ok := agents.Find(targetAgent)
+				if !ok {
+					if agentFlag != "" {
+						return fmt.Errorf("unknown agent %q (run 'coffin agents' to list)", agentFlag)
+					}
+				} else {
+					initAgent = &a
+				}
+			}
+			return runTUI(cwd, initAgent, &cfg, cfgErr)
 		},
 	}
 	root.Flags().StringVarP(&agentFlag, "agent", "a", "", "Launch a bundled ACP agent by short name or identity")
@@ -51,7 +60,8 @@ func main() {
 				return err
 			}
 			a := agents.Custom(commandLine(args))
-			return runTUI(cwd, &a)
+			cfg, cfgErr := config.Load("")
+			return runTUI(cwd, &a, &cfg, cfgErr)
 		},
 	}
 	// Everything after the agent binary belongs to the agent, flags included.
@@ -249,11 +259,16 @@ func commandLine(args []string) string {
 	return strings.Join(out, " ")
 }
 
-func runTUI(cwd string, initAgent *agents.Agent) error {
+func runTUI(cwd string, initAgent *agents.Agent, cfg *config.Config, cfgErr error) error {
 	var notice string
+	if cfgErr != nil {
+		notice = "config error: " + cfgErr.Error()
+	}
 	db, err := store.Open("")
 	if err != nil {
-		notice = "db disabled: " + err.Error()
+		if notice == "" {
+			notice = "db disabled: " + err.Error()
+		}
 		db = nil
 	} else {
 		defer db.Close()
@@ -261,6 +276,7 @@ func runTUI(cwd string, initAgent *agents.Agent) error {
 	m := tui.New(tui.Options{
 		CWD:          cwd,
 		DB:           db,
+		Config:       cfg,
 		InitialAgent: initAgent,
 		Notice:       notice,
 	})

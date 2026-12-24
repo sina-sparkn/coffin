@@ -35,4 +35,27 @@ func TestDesignSystemComponents(t *testing.T) {
 			t.Fatalf("header width %d exceeded %d", got, w)
 		}
 	}
+
+	logo := th.RenderLogo(60, false)
+	if lipgloss.Height(logo) != 3 || !strings.Contains(stripANSI(logo), "▄▀▀▀▀") {
+		t.Fatalf("unexpected 3-row block logo:\n%s", logo)
+	}
+	if got := lipgloss.Width(th.RenderLogo(20, false)); got > 20 {
+		t.Fatalf("compact fallback logo width %d exceeded 20", got)
+	}
+	if got := lipgloss.Width(th.RenderLogoField(52)); got > 52 {
+		t.Fatalf("logo field width %d exceeded 52", got)
+	}
+
+	row := th.SelectedRow(36,
+		RowSeg{Text: "/model ", FG: th.Secondary, Bold: true},
+		RowSeg{Text: "Switch model", FG: th.FgBase},
+	)
+	if got := lipgloss.Width(row); got != 36 {
+		t.Fatalf("expected SelectedRow width 36, got %d: %q", got, stripANSI(row))
+	}
+	danger := th.DangerRow(30, RowSeg{Text: "Delete session", Bold: true})
+	if got := lipgloss.Width(danger); got != 30 {
+		t.Fatalf("expected DangerRow width 30, got %d", got)
+	}
 }

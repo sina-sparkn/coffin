@@ -96,14 +96,157 @@ type SessionModeState struct {
 	CurrentModeID  string `json:"currentModeId"`
 }
 
+type ModelInfo struct {
+	ModelID     string `json:"modelId"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type SessionModelState struct {
+	AvailableModels []ModelInfo `json:"availableModels"`
+	CurrentModelID  string      `json:"currentModelId"`
+}
+
+// ModelDisplayName returns the human-readable name for modelID, falling back to modelID.
+func (s *SessionModelState) ModelDisplayName(modelID string) string {
+	if modelID == "" && s != nil {
+		modelID = s.CurrentModelID
+	}
+	if s != nil {
+		for _, m := range s.AvailableModels {
+			if m.ModelID == modelID && m.Name != "" {
+				return m.Name
+			}
+		}
+	}
+	return modelID
+}
+
+type ConfigOptionValue struct {
+	Value       string `json:"value"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type ConfigOptionGroup struct {
+	Group   string              `json:"group,omitempty"`
+	Name    string              `json:"name,omitempty"`
+	Options []ConfigOptionValue `json:"options,omitempty"`
+}
+
+// ConfigOption represents an ACP v1 session config option (select or boolean).
+// CurrentValue and Options are RawMessage so boolean values or grouped option
+// arrays never break decoding of session/new or session/load responses.
+type ConfigOption struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name,omitempty"`
+	Category     string          `json:"category,omitempty"`
+	Type         string          `json:"type,omitempty"`
+	CurrentValue json.RawMessage `json:"currentValue,omitempty"`
+	Options      json.RawMessage `json:"options,omitempty"`
+}
+
+// CurrentString returns CurrentValue if it is a JSON string, else "".
+func (o ConfigOption) CurrentString() string {
+	var s string
+	if len(o.CurrentValue) > 0 && json.Unmarshal(o.CurrentValue, &s) == nil {
+		return s
+	}
+	return ""
+}
+
+// ParsedOptions decodes both flat SessionConfigSelectOption arrays and grouped
+// SessionConfigSelectGroup arrays into a flat slice of ConfigOptionValue.
+func (o ConfigOption) ParsedOptions() []ConfigOptionValue {
+	if len(o.Options) == 0 {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(o.Options, &items); err != nil {
+		return nil
+	}
+	var out []ConfigOptionValue
+	for _, raw := range items {
+		var grp ConfigOptionGroup
+		if json.Unmarshal(raw, &grp) == nil && len(grp.Options) > 0 {
+			groupLabel := grp.Name
+			if groupLabel == "" {
+				groupLabel = grp.Group
+			}
+			for _, ov := range grp.Options {
+				if ov.Description == "" && groupLabel != "" {
+					ov.Description = groupLabel
+				}
+				out = append(out, ov)
+			}
+			continue
+		}
+		var ov ConfigOptionValue
+		if json.Unmarshal(raw, &ov) == nil && ov.Value != "" {
+			out = append(out, ov)
+		}
+	}
+	return out
+}
+
+// modelStateFromConfigOptions extracts a SessionModelState from ACP v1
+// configOptions when an agent exposes model selection there.
+func modelStateFromConfigOptions(opts []ConfigOption) (*SessionModelState, string) {
+	for _, opt := range opts {
+		if opt.Category == "model" || opt.ID == "model" {
+			st := &SessionModelState{CurrentModelID: opt.CurrentString()}
+			for _, ov := range opt.ParsedOptions() {
+				st.AvailableModels = append(st.AvailableModels, ModelInfo{
+					ModelID:     ov.Value,
+					Name:        ov.Name,
+					Description: ov.Description,
+				})
+			}
+			return st, opt.ID
+		}
+	}
+	return nil, ""
+}
+
+// modeStateFromConfigOptions extracts a SessionModeState from ACP v1
+// configOptions when an agent exposes mode selection there.
+func modeStateFromConfigOptions(opts []ConfigOption) (*SessionModeState, string) {
+	for _, opt := range opts {
+		if opt.Category == "mode" || opt.ID == "mode" {
+			st := &SessionModeState{CurrentModeID: opt.CurrentString()}
+			for _, ov := range opt.ParsedOptions() {
+				name := ov.Name
+				if name == "" {
+					name = ov.Value
+				}
+				st.AvailableModes = append(st.AvailableModes, Mode{
+					ID:          ov.Value,
+					Name:        name,
+					Description: ov.Description,
+				})
+			}
+			return st, opt.ID
+		}
+	}
+	return nil, ""
+}
+
+// SetConfigOptionResponse represents the optional payload returned by
+// session/set_config_option.
+type SetConfigOptionResponse struct {
+	ConfigOptions []ConfigOption `json:"configOptions,omitempty"`
+}
+
 type NewSessionParams struct {
 	CWD        string      `json:"cwd"`
 	MCPServers []McpServer `json:"mcpServers"`
 }
 
 type NewSessionResponse struct {
-	SessionID string            `json:"sessionId"`
-	Modes     *SessionModeState `json:"modes,omitempty"`
+	SessionID     string             `json:"sessionId"`
+	Modes         *SessionModeState  `json:"modes,omitempty"`
+	Models        *SessionModelState `json:"models,omitempty"`
+	ConfigOptions []ConfigOption     `json:"configOptions,omitempty"`
 }
 
 type LoadSessionParams struct {
@@ -113,7 +256,9 @@ type LoadSessionParams struct {
 }
 
 type LoadSessionResponse struct {
-	Modes *SessionModeState `json:"modes,omitempty"`
+	Modes         *SessionModeState  `json:"modes,omitempty"`
+	Models        *SessionModelState `json:"models,omitempty"`
+	ConfigOptions []ConfigOption     `json:"configOptions,omitempty"`
 }
 
 type ContentBlock struct {

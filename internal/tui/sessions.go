@@ -13,6 +13,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"coffin/internal/acp"
 	"coffin/internal/agents"
+	"coffin/internal/store"
 	"coffin/internal/styles"
 )
 
@@ -42,8 +43,21 @@ func (m Model) launchSession(a agents.Agent, resumeID string, sessionPK int64, t
 		busySince:    time.Now(),
 		toolIndex:    make(map[string]uint64),
 		terminals:    make(map[string]string),
+		changes:      make(map[string]*fileChange),
 		followBottom: true,
 		vp:           vp,
+	}
+	// Restore locally persisted transcript immediately when resuming a session.
+	if m.db != nil && sessionPK > 0 {
+		if msgs, err := m.db.LoadMessages(sessionPK, 500); err == nil {
+			for _, msg := range msgs {
+				b := blockFromStoredMessage(msg)
+				s.appendBlock(b)
+				if b.kind == blockTool && b.toolCall.ToolCallID != "" {
+					s.toolIndex[b.toolCall.ToolCallID] = b.id
+				}
+			}
+		}
 	}
 	s.appendBlock(&block{
 		kind: blockSystem,
@@ -83,6 +97,7 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		return m, nil
 	}
 
+	var extraCmds []tea.Cmd
 	switch ev.Kind {
 	case acp.EventReady:
 		s.state = stateIdle
@@ -108,7 +123,8 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 	case acp.EventUserChunk:
 		s.streaming = false
 		s.thinking = false
-		s.appendBlock(&block{kind: blockUser, text: ev.Text})
+		blk := s.appendBlock(&block{kind: blockUser, text: ev.Text})
+		m.persistBlock(s, blk)
 
 	case acp.EventThoughtChunk:
 		s.streaming = false
@@ -121,6 +137,9 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 
 	case acp.EventAgentChunk:
 		s.thinking = false
+		if s != m.activeSession() {
+			s.unread = true
+		}
 		if s.streaming && len(s.blocks) > 0 && s.blocks[len(s.blocks)-1].kind == blockAgent {
 			s.blocks[len(s.blocks)-1].text += ev.Text
 		} else {
@@ -134,17 +153,26 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		if bid, ok := s.toolIndex[ev.ToolCall.ToolCallID]; ok {
 			if existing := s.findBlockByID(bid); existing != nil {
 				existing.toolCall = ev.ToolCall
+				m.persistBlock(s, existing)
 				break
 			}
 		}
 		blk := s.appendBlock(&block{kind: blockTool, toolCall: ev.ToolCall})
 		s.toolIndex[ev.ToolCall.ToolCallID] = blk.id
+		m.persistBlock(s, blk)
 
 	case acp.EventPlan:
 		s.plan = ev.Plan
 
 	case acp.EventCommands:
-		s.commands = ev.Commands
+		s.commands = normalizeAgentCommands(ev.Commands)
+		if s == m.activeSession() && m.mode == modeChat {
+			wasPop := m.popupLines()
+			m.updateCompletions()
+			if m.popupLines() != wasPop {
+				m.resizeViewports()
+			}
+		}
 
 	case acp.EventModes:
 		s.modes = ev.Modes
@@ -152,6 +180,16 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 
 	case acp.EventMode:
 		s.currentMode = ev.ModeID
+
+	case acp.EventModels:
+		s.models = ev.Models
+		s.currentModel = ev.ModelID
+
+	case acp.EventModel:
+		s.currentModel = ev.ModelID
+		if s.models != nil {
+			s.models.CurrentModelID = ev.ModelID
+		}
 
 	case acp.EventUsage:
 		s.usageUsed = ev.Used
@@ -169,6 +207,12 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 			shownAt:    time.Now(),
 		})
 		m.overlay = overlayPermission
+		if ac := m.attentionCmd("Coffin — Permission Required", s.agent.Name+": "+ev.ToolCall.Title, true); ac != nil {
+			extraCmds = append(extraCmds, ac)
+		}
+
+	case acp.EventFileWrite:
+		s.recordFileChange(ev.FileWrite)
 
 	case acp.EventTerminal:
 		status := "running"
@@ -212,13 +256,24 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 	} else {
 		s.dirty = true
 	}
-	return m, waitACPEvent(sessionID, s.client.Events)
+	if s.client != nil {
+		extraCmds = append(extraCmds, waitACPEvent(sessionID, s.client.Events))
+	}
+	return m, tea.Batch(extraCmds...)
 }
 
 func (m Model) handlePromptDone(msg promptDoneMsg) (tea.Model, tea.Cmd) {
 	s := m.findSession(msg.sessionID)
 	if s == nil {
 		return m, nil
+	}
+	// Persist the final assistant/thought blocks from this turn.
+	if len(s.blocks) > 0 {
+		for i := len(s.blocks) - 1; i >= 0 && i >= len(s.blocks)-4; i-- {
+			if s.blocks[i].kind == blockAgent || s.blocks[i].kind == blockThought {
+				m.persistBlock(s, s.blocks[i])
+			}
+		}
 	}
 	s.streaming = false
 	s.thinking = false
@@ -235,16 +290,32 @@ func (m Model) handlePromptDone(msg promptDoneMsg) (tea.Model, tea.Cmd) {
 	}
 	m.resizeViewports()
 	if msg.err != nil {
-		s.appendBlock(&block{kind: blockError, text: msg.err.Error()})
+		blk := s.appendBlock(&block{kind: blockError, text: msg.err.Error()})
+		m.persistBlock(s, blk)
 	} else if msg.stop != "" && msg.stop != "end_turn" {
 		s.appendBlock(&block{kind: blockSystem, text: "turn ended: " + msg.stop})
 	}
+	var cmds []tea.Cmd
 	if s == m.activeSession() && m.mode == modeChat {
 		m.refreshViewport(s)
 	} else {
+		s.unread = true
 		s.dirty = true
+		if ac := m.attentionCmd("Coffin — Turn Finished", s.title+" ("+s.agent.ShortName+")", false); ac != nil {
+			cmds = append(cmds, ac)
+		}
 	}
-	return m, nil
+	// Auto-dequeue next queued prompt on clean completion.
+	if s.state == stateIdle && msg.err == nil && msg.stop != "cancelled" && len(s.queue) > 0 && s == m.activeSession() {
+		nextPrompt := s.queue[0]
+		s.queue = s.queue[1:]
+		nextM, nextCmd := m.dispatchPrompt(s, nextPrompt)
+		if nextCmd != nil {
+			cmds = append(cmds, nextCmd)
+		}
+		return nextM, tea.Batch(cmds...)
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
@@ -255,7 +326,7 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 
 	if strings.HasPrefix(text, "/") {
 		fields := strings.Fields(text)
-		cmd := strings.TrimPrefix(fields[0], "/")
+		cmd := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
 		arg := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
 		switch cmd {
 		case "help":
@@ -268,11 +339,33 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 			m.agentAvail = refreshAvailability(m.catalog)
 			m.refreshLastSession()
 			m.filterCatalog()
+			m.dirs.focused = false
+			m.dirs.filter.Blur()
+			m.input.Blur()
 			m.mode = modeLauncher
 			m.launcherFilter.Focus()
 			return m, nil
 		case "sessions":
 			return m, m.openSessionsModal()
+		case "search":
+			return m, m.openTranscriptSearch(arg)
+		case "changes":
+			m.openChangesModal()
+			return m, nil
+		case "find":
+			m.openConvSearch()
+			return m, nil
+		case "queue":
+			if arg == "clear" {
+				s.queue = nil
+				m.resizeViewports()
+				return m, m.setNoticeKind(styles.BadgeKindInfo, "prompt queue cleared")
+			}
+			if len(s.queue) == 0 {
+				return m, m.setNoticeKind(styles.BadgeKindInfo, "prompt queue is empty")
+			}
+			preview := styles.Truncate(strings.ReplaceAll(s.queue[0], "\n", " "), 40)
+			return m, m.setNoticeKind(styles.BadgeKindInfo, fmt.Sprintf("%d queued (next: %s · /queue clear)", len(s.queue), preview))
 		case "doctor":
 			m.overlay = overlayDoctor
 			return m, nil
@@ -287,41 +380,64 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		case "clear":
 			s.clearBlocks()
 			m.refreshViewport(s)
-			return m, nil
+			return m, m.setNoticeKind(styles.BadgeKindInfo, "conversation cleared")
 		case "thoughts":
 			m.showThoughts = !m.showThoughts
 			m.refreshViewport(s)
 			return m, m.setNoticeKind(styles.BadgeKindInfo, fmt.Sprintf("thoughts: %v", m.showThoughts))
 		case "rename":
-			if arg != "" {
-				if m.db != nil && s.sessionPK != 0 {
-					if err := m.db.RenameSession(s.sessionPK, arg); err != nil {
-						return m, m.setNoticeKind(styles.BadgeKindError, "rename failed: "+err.Error())
-					}
-				}
-				s.title = arg
-				s.autoTitled = true
-				m.refreshLastSession()
-				return m, m.setNoticeKind(styles.BadgeKindSuccess, "renamed: "+arg)
+			if arg == "" {
+				return m, m.openRenamePicker(s)
 			}
-			return m, m.setNotice("usage: /rename <title>")
+			if m.db != nil && s.sessionPK != 0 {
+				if err := m.db.RenameSession(s.sessionPK, arg); err != nil {
+					return m, m.setNoticeKind(styles.BadgeKindError, "rename failed: "+err.Error())
+				}
+			}
+			s.title = arg
+			s.autoTitled = true
+			m.refreshLastSession()
+			return m, m.setNoticeKind(styles.BadgeKindSuccess, "renamed: "+arg)
 		case "mode":
 			if arg == "" {
-				if s.modes == nil || len(s.modes.AvailableModes) == 0 {
-					return m, m.setNotice("agent exposes no modes")
+				if s.modes != nil && len(s.modes.AvailableModes) > 0 {
+					return m, m.openModePicker(s)
 				}
-				var names []string
-				for _, md := range s.modes.AvailableModes {
-					names = append(names, md.ID)
+				if s.hasAgentCommand("mode") {
+					// Forward /mode to agents that implement it as a slash command.
+					break
 				}
-				s.appendBlock(&block{kind: blockSystem, text: "Modes: " + strings.Join(names, ", ") + " (current: " + s.currentMode + ")"})
-				m.refreshViewport(s)
-				return m, nil
+				return m, m.setNotice("agent exposes no modes via ACP")
+			}
+			if s.client == nil {
+				return m, m.setNotice("agent is not connected")
 			}
 			sid := s.id
 			client := s.client
 			return m, func() tea.Msg {
 				return modeSetMsg{sessionID: sid, modeID: arg, err: client.SetMode(context.Background(), arg)}
+			}
+		case "model":
+			if arg == "" {
+				if s.models != nil && len(s.models.AvailableModels) > 0 {
+					return m, m.openModelPicker(s)
+				}
+				if s.hasAgentCommand("model") {
+					// Forward /model to agents that implement it as a slash command.
+					break
+				}
+				if s.currentModel != "" {
+					return m, m.setNoticeKind(styles.BadgeKindInfo, "current model: "+s.modelDisplayName())
+				}
+				return m, m.setNotice("agent exposes no models via ACP")
+			}
+			if s.client == nil {
+				return m, m.setNotice("agent is not connected")
+			}
+			sid := s.id
+			client := s.client
+			return m, func() tea.Msg {
+				return modelSetMsg{sessionID: sid, modelID: arg, err: client.SetModel(context.Background(), arg)}
 			}
 		case "close":
 			return m.closeActiveSession()
@@ -362,10 +478,18 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		return m, shellCmdExec
 	}
 
+	if s.state == stateBusy {
+		s.queue = append(s.queue, text)
+		m.resizeViewports()
+		return m, m.setNoticeKind(styles.BadgeKindInfo, fmt.Sprintf("queued prompt (%d)", len(s.queue)))
+	}
 	if s.state != stateIdle {
 		return m, m.setNotice("agent is not ready")
 	}
+	return m.dispatchPrompt(s, text)
+}
 
+func (m Model) dispatchPrompt(s *session, text string) (tea.Model, tea.Cmd) {
 	var dbNotice tea.Cmd
 	// Auto-title session from the first meaningful user prompt so saved sessions
 	// are immediately distinguishable in the Session Browser.
@@ -403,7 +527,8 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 	s.busySince = time.Now()
 	m.spinFrame = 0
 	m.resizeViewports()
-	s.appendBlock(&block{kind: blockUser, text: text})
+	blk := s.appendBlock(&block{kind: blockUser, text: text})
+	m.persistBlock(s, blk)
 	s.followBottom = true
 	m.refreshViewport(s)
 
@@ -424,6 +549,64 @@ func (m Model) submitInput(text string) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, histNotice)
 	}
 	return m, tea.Batch(cmds...)
+}
+
+func (m *Model) persistBlock(s *session, b *block) {
+	if m.db == nil || s == nil || s.sessionPK == 0 || b == nil {
+		return
+	}
+	role := "system"
+	content := b.text
+	switch b.kind {
+	case blockUser:
+		role = "user"
+	case blockAgent:
+		role = "agent"
+	case blockThought:
+		role = "thought"
+	case blockTool:
+		role = "tool"
+		if content == "" {
+			content = b.toolCall.Title
+		}
+	case blockShell:
+		role = "shell"
+		if b.cmd != "" {
+			content = "$ " + b.cmd + "\n" + b.text
+		}
+	case blockError:
+		role = "error"
+	}
+	if err := m.db.SaveMessage(s.sessionPK, b.id, role, content, "{}"); err != nil {
+		m.notice = "transcript save failed: " + err.Error()
+		m.noticeKind = styles.BadgeKindWarn
+	}
+}
+
+func blockFromStoredMessage(msg store.Message) *block {
+	switch msg.Role {
+	case "user":
+		return &block{kind: blockUser, text: msg.Content}
+	case "agent":
+		return &block{kind: blockAgent, text: msg.Content}
+	case "thought":
+		return &block{kind: blockThought, text: msg.Content}
+	case "tool":
+		return &block{kind: blockTool, toolCall: acp.ToolCall{Title: msg.Content, Status: "completed"}}
+	case "shell":
+		cmd, out := "", msg.Content
+		if strings.HasPrefix(out, "$ ") {
+			if nl := strings.IndexByte(out, '\n'); nl >= 0 {
+				cmd = out[2:nl]
+				out = out[nl+1:]
+			}
+		}
+		return &block{kind: blockShell, cmd: cmd, text: out}
+	case "error":
+		return &block{kind: blockError, text: msg.Content}
+	default:
+		return &block{kind: blockSystem, text: msg.Content}
+	}
 }
 
 func deriveSessionTitle(prompt string) string {
@@ -491,14 +674,32 @@ func (m *Model) updateCompletions() {
 
 	if strings.HasPrefix(val, "/") && !strings.ContainsAny(val, " \t\n") {
 		q := strings.ToLower(strings.TrimPrefix(val, "/"))
+		s := m.activeSession()
+		seen := make(map[string]bool)
 		var matches []slashItem
 		for _, bc := range builtinCommands {
-			if q == "" || strings.Contains(strings.ToLower(bc.name), q) {
-				matches = append(matches, bc)
+			if q != "" && !strings.Contains(strings.ToLower(bc.name), q) {
+				continue
 			}
+			// If an agent provides its own /model or /mode and does not expose ACP
+			// models/modes state, mark the single entry as forwarded to the agent.
+			item := bc
+			if s != nil {
+				if bc.name == "model" && (s.models == nil || len(s.models.AvailableModels) == 0) && s.hasAgentCommand("model") {
+					item.builtin = false
+				}
+				if bc.name == "mode" && (s.modes == nil || len(s.modes.AvailableModes) == 0) && s.hasAgentCommand("mode") {
+					item.builtin = false
+				}
+			}
+			seen[bc.name] = true
+			matches = append(matches, item)
 		}
-		if s := m.activeSession(); s != nil {
+		if s != nil {
 			for _, ac := range s.commands {
+				if seen[ac.Name] {
+					continue
+				}
 				if q == "" || strings.Contains(strings.ToLower(ac.Name), q) {
 					hint := ""
 					if ac.Input != nil {
@@ -511,9 +712,11 @@ func (m *Model) updateCompletions() {
 		if len(matches) > 0 {
 			m.slActive = true
 			m.slMatches = matches
-			if m.slCursor >= len(matches) {
-				m.slCursor = 0
-			}
+			m.slCursor = clampIndex(m.slCursor, len(matches))
+			m.slOffset = adjustScrollOffset(m.slCursor, m.slOffset, completionPopupMaxRows, len(matches))
+		} else {
+			m.slCursor = 0
+			m.slOffset = 0
 		}
 		return
 	}
@@ -524,7 +727,7 @@ func (m *Model) updateCompletions() {
 		for _, f := range m.files {
 			if q == "" || strings.Contains(strings.ToLower(f), q) {
 				matches = append(matches, f)
-				if len(matches) >= 8 {
+				if len(matches) >= 40 {
 					break
 				}
 			}
@@ -532,9 +735,11 @@ func (m *Model) updateCompletions() {
 		if len(matches) > 0 {
 			m.atActive = true
 			m.atMatches = matches
-			if m.atCursor >= len(matches) {
-				m.atCursor = 0
-			}
+			m.atCursor = clampIndex(m.atCursor, len(matches))
+			m.atOffset = adjustScrollOffset(m.atCursor, m.atOffset, completionPopupMaxRows, len(matches))
+		} else {
+			m.atCursor = 0
+			m.atOffset = 0
 		}
 	}
 }
@@ -580,6 +785,51 @@ func indexFilesCmd(root string) tea.Cmd {
 	}
 }
 
+func normalizeAgentCommands(in []acp.AvailableCommand) []acp.AvailableCommand {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]acp.AvailableCommand, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, c := range in {
+		name := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		c.Name = name
+		out = append(out, c)
+	}
+	return out
+}
+
+func (s *session) hasAgentCommand(name string) bool {
+	if s == nil {
+		return false
+	}
+	target := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	for _, c := range s.commands {
+		if strings.EqualFold(strings.TrimPrefix(c.Name, "/"), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *session) modelDisplayName() string {
+	if s == nil {
+		return ""
+	}
+	if s.models != nil {
+		return s.models.ModelDisplayName(s.currentModel)
+	}
+	return s.currentModel
+}
+
 func (m *Model) activeSession() *session {
 	if len(m.sessions) == 0 || m.activeIdx < 0 || m.activeIdx >= len(m.sessions) {
 		return nil
@@ -603,9 +853,12 @@ func (m *Model) switchTab(delta int) tea.Cmd {
 	m.activeIdx = (m.activeIdx + delta + len(m.sessions)) % len(m.sessions)
 	m.clearNotice()
 	if s := m.activeSession(); s != nil {
+		s.unread = false
 		if s.dirty {
 			m.refreshViewport(s)
 		}
+		m.updateCompletions()
+		m.resizeViewports()
 		return indexFilesCmd(s.cwd)
 	}
 	return nil

@@ -129,7 +129,7 @@ func (d *dirFinder) goUp() bool {
 
 func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) string {
 	inner := max(8, width-4)
-	borderColor := t.FgMostSubtle
+	borderColor := t.Palette.BorderMuted
 	title := t.BadgeSubtle.Render("FILES")
 	if d.focused {
 		borderColor = t.Primary
@@ -164,8 +164,10 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 		}
 		nameText := styles.Truncate(e.name+mark, max(4, inner-4))
 		if d.focused && i == d.cursor {
-			row := t.Key.Render("▸ ") + iconStyle.Render(icon) + " " + nameText
-			lines = append(lines, t.RowSelected.Width(inner).Render(row))
+			lines = append(lines, t.SelectedRow(inner,
+				styles.RowSeg{Text: icon + " ", FG: iconStyle.GetForeground()},
+				styles.RowSeg{Text: nameText, FG: t.FgBase, Bold: true},
+			))
 		} else {
 			st := t.Subtle
 			if e.name == ".." {

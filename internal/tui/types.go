@@ -12,6 +12,7 @@ import (
 	"charm.land/glamour/v2"
 	"coffin/internal/acp"
 	"coffin/internal/agents"
+	"coffin/internal/config"
 	"coffin/internal/store"
 	"coffin/internal/styles"
 )
@@ -32,10 +33,29 @@ const (
 	overlayNone overlayKind = iota
 	overlayPermission
 	overlaySessions
+	overlayChanges
+	overlayTranscriptSearch
 	overlayPalette
+	overlayPicker
 	overlayHelp
 	overlayDoctor
 )
+
+type pickerKind int
+
+const (
+	pickerNone pickerKind = iota
+	pickerModel
+	pickerMode
+	pickerRename
+)
+
+type pickerOption struct {
+	id      string
+	name    string
+	desc    string
+	current bool
+}
 
 type sessState int
 
@@ -63,10 +83,16 @@ type session struct {
 	commands     []acp.AvailableCommand
 	modes        *acp.SessionModeState
 	currentMode  string
+	models       *acp.SessionModelState
+	currentModel string
 	usageUsed    int
 	usageSize    int
 	usageCost    *acp.Cost
 	terminals    map[string]string
+	changes      map[string]*fileChange
+	changeOrder  []string
+	queue        []string
+	unread       bool
 	streaming    bool
 	thinking     bool
 	busySince    time.Time
@@ -92,6 +118,11 @@ type promptDoneMsg struct {
 type modeSetMsg struct {
 	sessionID int
 	modeID    string
+	err       error
+}
+type modelSetMsg struct {
+	sessionID int
+	modelID   string
 	err       error
 }
 type shellDoneMsg struct {
@@ -128,12 +159,17 @@ type slashItem struct {
 
 var builtinCommands = []slashItem{
 	{name: "help", desc: "Show keybindings and commands", builtin: true},
-	{name: "palette", desc: "Open command palette (ctrl+k)", builtin: true},
+	{name: "palette", desc: "Open command palette", builtin: true},
 	{name: "new", desc: "Open Agent Store to start another session", builtin: true},
 	{name: "sessions", desc: "Browse, search, rename, or delete saved sessions", builtin: true},
-	{name: "rename", desc: "Rename current session", hint: "<title>", builtin: true},
+	{name: "search", desc: "Search across saved local transcripts", hint: "[query]", builtin: true},
+	{name: "changes", desc: "Inspect, copy, or revert ACP file changes", builtin: true},
+	{name: "find", desc: "Search within active conversation", builtin: true},
+	{name: "queue", desc: "Manage queued prompts", hint: "[clear]", builtin: true},
+	{name: "rename", desc: "Rename current session", hint: "[title]", builtin: true},
 	{name: "mode", desc: "Switch or list agent modes", hint: "[id]", builtin: true},
-	{name: "tools", desc: "Toggle expanded tool cards (ctrl+o)", builtin: true},
+	{name: "model", desc: "Switch or list agent models", hint: "[id]", builtin: true},
+	{name: "tools", desc: "Toggle expanded tool cards", builtin: true},
 	{name: "thoughts", desc: "Toggle agent reasoning blocks", builtin: true},
 	{name: "copy", desc: "Copy last assistant reply to clipboard", builtin: true},
 	{name: "export", desc: "Export conversation to Markdown file", hint: "[path]", builtin: true},
@@ -152,6 +188,7 @@ type paletteAction struct {
 
 // Model is the single Bubble Tea v2 model driving Coffin.
 type Model struct {
+	cfg             config.Config
 	theme           styles.Theme
 	cwd             string
 	branch          string
@@ -181,13 +218,14 @@ type Model struct {
 	dirs dirFinder
 
 	// Launcher state
-	catalog        []agents.Agent
-	filteredAgents []agents.Agent
-	agentAvail     map[string]bool
-	installedOnly  bool
-	launcherFilter textinput.Model
-	launcherCursor int
-	lastSession    *store.Session
+	catalog           []agents.Agent
+	filteredAgents    []agents.Agent
+	agentAvail        map[string]bool
+	installedOnly     bool
+	showMissingAgents bool
+	launcherFilter    textinput.Model
+	launcherCursor    int
+	lastSession       *store.Session
 
 	// Active sessions
 	sessions  []*session
@@ -200,9 +238,11 @@ type Model struct {
 	atActive  bool
 	atMatches []string
 	atCursor  int
+	atOffset  int
 	slActive  bool
 	slMatches []slashItem
 	slCursor  int
+	slOffset  int
 
 	// Permission overlay
 	permQueue []*permRequest
@@ -222,6 +262,30 @@ type Model struct {
 	paletteMatches []paletteAction
 	paletteCursor  int
 
+	// Interactive picker overlay (/model, /mode)
+	pickerKind    pickerKind
+	pickerFilter  textinput.Model
+	pickerAll     []pickerOption
+	pickerMatches []pickerOption
+	pickerCursor  int
+
+	// Changes panel overlay
+	changesCursor  int
+	changesScroll  int
+	changesConfirm string
+
+	// In-conversation search
+	convSearchActive  bool
+	convSearchInput   textinput.Model
+	convSearchFilter  string
+	convSearchMatches []uint64
+	convSearchCursor  int
+
+	// Saved transcript search overlay
+	transcriptInput   textinput.Model
+	transcriptResults []store.MessageSearchResult
+	transcriptCursor  int
+
 	initialAgent *agents.Agent
 }
 
@@ -229,6 +293,7 @@ type Model struct {
 type Options struct {
 	CWD          string
 	DB           *store.DB
+	Config       *config.Config
 	InitialAgent *agents.Agent
 	Notice       string
 }

@@ -21,8 +21,14 @@ func TestLauncherAndStyles(t *testing.T) {
 	m.width = 100
 	m.height = 30
 	view := m.View().Content
-	if !strings.Contains(view, "Claude Code") || !strings.Contains(view, "OpenCode") {
-		t.Fatalf("launcher view missing expected agents:\n%s", view)
+	if !strings.Contains(view, "Not installed") && !strings.Contains(view, "Claude Code") {
+		t.Fatalf("launcher view missing agents / collapsed section:\n%s", view)
+	}
+	// Expanding missing agents reveals uninstalled entries like Claude Code & OpenCode.
+	m.showMissingAgents = true
+	expanded := m.View().Content
+	if !strings.Contains(expanded, "Claude Code") || !strings.Contains(expanded, "OpenCode") {
+		t.Fatalf("expanded launcher view missing expected agents:\n%s", expanded)
 	}
 
 	m.launcherFilter.SetValue("gemini")

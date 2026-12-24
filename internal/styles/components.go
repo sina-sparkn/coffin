@@ -2,6 +2,7 @@ package styles
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -189,6 +190,71 @@ func (t Theme) ConfirmPills(labels []string, selected int, stylesFor func(i int)
 		}
 	}
 	return strings.Join(pills, " ")
+}
+
+// RowSeg is a styled segment rendered inside an unbroken highlight row.
+type RowSeg struct {
+	Text   string
+	FG     color.Color
+	Bold   bool
+	Italic bool
+}
+
+// SelectedRow renders a seamless full-width highlighted list row with a crisp
+// left accent bar (▌) and unbroken background across every segment (zero ANSI
+// reset holes). In NO_COLOR mode it falls back to reverse video.
+func (t Theme) SelectedRow(width int, segs ...RowSeg) string {
+	return t.highlightRow(width, t.SelectionBg, t.Secondary, t.FgBase, segs...)
+}
+
+// DangerRow renders a seamless full-width destructive confirmation row.
+func (t Theme) DangerRow(width int, segs ...RowSeg) string {
+	return t.highlightRow(width, t.Destructive, t.OnPrimary, t.OnPrimary, segs...)
+}
+
+func (t Theme) highlightRow(width int, bg, barFG, defaultFG color.Color, segs ...RowSeg) string {
+	if width <= 0 {
+		return ""
+	}
+	if t.NoColor {
+		var plain strings.Builder
+		plain.WriteString(Pointer + " ")
+		for _, s := range segs {
+			plain.WriteString(s.Text)
+		}
+		txt := Truncate(plain.String(), width)
+		pad := max(0, width-lipgloss.Width(txt))
+		return lipgloss.NewStyle().Reverse(true).Bold(true).Render(txt + strings.Repeat(" ", pad))
+	}
+
+	var b strings.Builder
+	barStyle := lipgloss.NewStyle().Background(bg).Foreground(barFG).Bold(true)
+	b.WriteString(barStyle.Render(BorderThick + " "))
+	used := lipgloss.Width(BorderThick) + 1
+
+	for _, s := range segs {
+		if s.Text == "" || used >= width {
+			continue
+		}
+		txt := Truncate(s.Text, width-used)
+		fg := s.FG
+		if fg == nil {
+			fg = defaultFG
+		}
+		st := lipgloss.NewStyle().Background(bg).Foreground(fg)
+		if s.Bold {
+			st = st.Bold(true)
+		}
+		if s.Italic {
+			st = st.Italic(true)
+		}
+		b.WriteString(st.Render(txt))
+		used += lipgloss.Width(txt)
+	}
+	if pad := width - used; pad > 0 {
+		b.WriteString(lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", pad)))
+	}
+	return b.String()
 }
 
 // FormatCount formats token counts concisely (e.g., 12400 -> "12.4k").

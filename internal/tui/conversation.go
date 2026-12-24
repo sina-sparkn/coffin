@@ -179,6 +179,13 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 		header += " " + t.Muted.Render(styles.Truncate(strings.Join(locs, ", "), max(10, width/2)))
 	}
 
+	// Collapse successful tool calls to one compact line unless expanded globally.
+	// Failed tool calls auto-expand so errors are immediately visible.
+	shouldShowBody := expanded || tc.Status == "failed" || (tc.Status != "completed" && len(tc.Content) > 0)
+	if !shouldShowBody {
+		return card.Render(header)
+	}
+
 	var parts []string
 	parts = append(parts, header)
 
@@ -262,10 +269,17 @@ func truncateRunes(s string, maxRunes int, suffix string) string {
 	return string(r[:maxRunes]) + suffix
 }
 
-func newMarkdownRenderer(width int) *glamour.TermRenderer {
+func newMarkdownRenderer(width int, themeName string) *glamour.TermRenderer {
 	w := max(30, width-4)
+	styleName := "dark"
+	switch themeName {
+	case "light":
+		styleName = "light"
+	case "no-color":
+		styleName = "notty"
+	}
 	r, err := glamour.NewTermRenderer(
-		glamour.WithStandardStyle("dark"),
+		glamour.WithStandardStyle(styleName),
 		glamour.WithWordWrap(w),
 	)
 	if err != nil {

@@ -21,12 +21,23 @@ const (
 	EventCommands
 	EventMode
 	EventModes
+	EventModel
+	EventModels
 	EventUsage
 	EventPermission
 	EventTerminal
+	EventFileWrite
 	EventError
 	EventExit
 )
+
+// FileWriteSnapshot records pre-write state before fs/write_text_file updates a file.
+type FileWriteSnapshot struct {
+	Path       string
+	Existed    bool
+	OldContent string
+	NewContent string
+}
 
 // Event is pushed from Client to any frontend (TUI or headless runner).
 type Event struct {
@@ -37,6 +48,9 @@ type Event struct {
 	Commands  []AvailableCommand
 	ModeID    string
 	Modes     *SessionModeState
+	ModelID   string
+	Models    *SessionModelState
+	ConfigID  string
 	Used      int
 	Size      int
 	Cost      *Cost
@@ -47,6 +61,7 @@ type Event struct {
 	TermCmd   string
 	TermOut   string
 	TermExit  *int
+	FileWrite *FileWriteSnapshot
 	Err       error
 	SessionID string
 }
@@ -113,6 +128,30 @@ func ParseSessionUpdate(raw json.RawMessage) (Event, bool) {
 			return Event{}, false
 		}
 		return Event{Kind: EventMode, ModeID: u.CurrentModeID}, true
+
+	case "current_model_update":
+		var u struct {
+			CurrentModelID string `json:"currentModelId"`
+		}
+		if err := json.Unmarshal(raw, &u); err != nil {
+			return Event{}, false
+		}
+		return Event{Kind: EventModel, ModelID: u.CurrentModelID}, true
+
+	case "config_option_update":
+		var u struct {
+			ConfigOptions []ConfigOption `json:"configOptions"`
+		}
+		if err := json.Unmarshal(raw, &u); err != nil {
+			return Event{}, false
+		}
+		if ms, cfgID := modelStateFromConfigOptions(u.ConfigOptions); ms != nil {
+			return Event{Kind: EventModels, Models: ms, ModelID: ms.CurrentModelID, ConfigID: cfgID}, true
+		}
+		if modes, cfgID := modeStateFromConfigOptions(u.ConfigOptions); modes != nil {
+			return Event{Kind: EventModes, Modes: modes, ModeID: modes.CurrentModeID, ConfigID: cfgID}, true
+		}
+		return Event{}, false
 
 	case "usage_update":
 		var u struct {

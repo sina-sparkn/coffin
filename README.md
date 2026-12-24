@@ -97,7 +97,10 @@ coffin replay /path/to/session.log
 | `ctrl+b` | Toggle left files panel (auto-collapses below 100 cols) |
 | `tab` / `shift+tab` | Switch focus to/from files panel |
 | `ctrl+d` | Toggle right info sidebar (session, mode, context bar, plan, terminals) |
-| `ctrl+o` | Expand / collapse tool cards and shell output |
+| `ctrl+y` | Open Changes Panel (diff, copy, revert ACP file writes) |
+| `ctrl+f` | Search in conversation (chat) / toggle uninstalled agents (launcher) |
+| `alt+e` / `alt+d` | Edit / drop last queued prompt (while agent works) |
+| `ctrl+o` | Expand / collapse tool cards (completed collapse to 1 line; failures auto-expand) |
 | `ctrl+[` / `ctrl+]` | Previous / next session tab |
 | `alt+1..9` | Jump to session tab `1..9` |
 | `ctrl+w` | Delete word (or close tab when input is empty) |
@@ -114,6 +117,8 @@ coffin replay /path/to/session.log
 | --- | --- |
 | `↑`/`k`, `↓`/`j` | Move selection |
 | `enter` | Confirm highlighted choice (after `500ms` type-ahead grace period) |
+| `pgup` / `pgdn` | Scroll diff output (and `ctrl+u`/`ctrl+d`) |
+| `f` | Toggle full-screen diff view |
 | `a` / `A` | Allow once / Allow always (if offered by agent) |
 | `r` / `R` | Reject once / Reject always (if offered by agent) |
 | `esc` | Cancel request |
@@ -130,6 +135,10 @@ coffin replay /path/to/session.log
 | `/palette` | Open Command Palette |
 | `/new` | Open Agent Store |
 | `/sessions` | Open Session Browser |
+| `/search <query>` | Search saved local SQLite transcripts across sessions |
+| `/changes` | Open Changes Panel (ACP file writes only; copy/revert) |
+| `/find` | Search within active conversation (`all`, `prompts`, `errors`, `tools`) |
+| `/queue [clear]` | Inspect or clear queued prompts |
 | `/rename <title>` | Rename the active session |
 | `/mode [id]` | List or switch agent modes (when exposed by the agent) |
 | `/tools` | Toggle expanded tool cards |
@@ -148,8 +157,8 @@ Agent-advertised slash commands received via ACP `available_commands_update` als
 ## Storage, Logging & Security
 
 - **State directory**: `$XDG_STATE_HOME/coffin` (defaults to `~/.local/state/coffin`).
-- **Session database**: `coffin.db` (SQLite, WAL mode, single connection, transactional migrations).
-  - **Important**: SQLite stores **session metadata only** (title, agent, session ID, working directory, command, prompt count, archived flag, timestamps) — **not** the full conversation transcript. Resuming a session relies on the agent advertising ACP `loadSession`.
+- **Session database**: `coffin.db` (SQLite, WAL mode, single connection, transactional migrations). Stores session metadata **and** local conversation transcripts (`messages` table) for `/search` and instant history display on resume. Full agent-side context restoration still depends on the agent advertising ACP `loadSession`.
+- **Config file**: `$XDG_CONFIG_HOME/coffin/config.json` (defaults to `~/.config/coffin/config.json`) supporting `default_agent`, `theme` (`auto`, `dark`, `light`, `high-contrast`; respects `NO_COLOR` and `COLORFGBG`), `sidebar_open`, `notifications` (`bell`, `desktop`), and `keybindings` overrides.
 - **Prompt & shell history**: Stored per project as JSONL under `history/<sanitized>-<sha256-8>/` with cross-process OS advisory locking (`flock` / `LockFileEx`), atomic one-time migration from legacy unhashed directories (never overwriting unreadable files and recovering if the destination disappears), idempotent entry IDs to prevent duplicates on uncertain close errors, and in-memory updates only after persistence succeeds.
 - **Wire logs**: Written to `$XDG_STATE_HOME/coffin/logs/` with `0700`/`0600` permissions. Override path with `COFFIN_LOG=/path/to/file.log`, or disable logging with `COFFIN_LOG=off`.
 - **Project-root confinement**: `fs/read_text_file` (`4 MiB` bounded read on the open descriptor), `fs/write_text_file` (atomic temp-file + rename preserving permissions), `@file` embedding (`2 MiB` cap), chat-mode `@file` attachment from the files panel, and `/export` all pass through `acp.ResolveWithinRoot`, rejecting `../` traversal, outside absolute paths, and escaping or dangling symlinks.

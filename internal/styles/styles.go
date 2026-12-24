@@ -17,6 +17,8 @@ import (
 
 // Theme holds Coffin's Charmtone semantic tokens and reusable Lipgloss styles.
 type Theme struct {
+	Name    string
+	NoColor bool
 	Palette Palette
 
 	Primary      color.Color
@@ -25,6 +27,7 @@ type Theme struct {
 	BgBase       color.Color
 	BgSurface    color.Color
 	BgElevated   color.Color
+	SelectionBg  color.Color
 	FgBase       color.Color
 	FgSubtle     color.Color
 	FgMuted      color.Color
@@ -67,13 +70,16 @@ type Theme struct {
 	PromptShellIcon  lipgloss.Style
 	PromptShellDots  lipgloss.Style
 
-	HeroCard     lipgloss.Style
-	FilterBox    lipgloss.Style
+	HeroCard       lipgloss.Style
+	FilterBox      lipgloss.Style
+	FilterBoxFocus lipgloss.Style
 	ComposerBox  lipgloss.Style
 	ComposerShl  lipgloss.Style
 	ComposerBlur lipgloss.Style
 	DirChip      lipgloss.Style
 	RowSelected  lipgloss.Style
+	CardSelected lipgloss.Style
+	CardNormal   lipgloss.Style
 	KeyChip      lipgloss.Style
 
 	SidebarBox   lipgloss.Style
@@ -101,13 +107,33 @@ type Theme struct {
 	DiffHunk  lipgloss.Style
 }
 
-// Default builds Coffin's Charmtone Pantera + Gum theme.
+// Default builds Coffin's Charmtone Pantera + Gum dark theme.
 func Default() Theme {
-	p := DefaultPalette()
+	return buildTheme(DefaultPalette(), "dark", false)
+}
+
+func buildTheme(p Palette, name string, noColor bool) Theme {
 	diffAddFg := p.DiffAddFg
 	diffDelFg := p.DiffDelFg
+	var diffAddBg, diffDelBg color.Color = lipgloss.NoColor{}, lipgloss.NoColor{}
+	selBg := p.SelectionBg
+	if !noColor {
+		diffAddBg = blendTint(p.DiffAddBase, p.BgBase, 0.25)
+		diffDelBg = blendTint(p.DiffDelBase, p.BgBase, 0.22)
+		switch name {
+		case "light":
+			selBg = blendTint(p.Primary, p.SelectionBg, 0.14)
+		case "high-contrast":
+			selBg = p.SelectionBg
+		default:
+			selBg = blendTint(p.Primary, p.BgElevated, 0.28)
+		}
+	}
+	p.SelectionBg = selBg
 
 	return Theme{
+		Name:    name,
+		NoColor: noColor,
 		Palette: p,
 
 		Primary:      p.Primary,
@@ -116,6 +142,7 @@ func Default() Theme {
 		BgBase:       p.BgBase,
 		BgSurface:    p.BgSurface,
 		BgElevated:   p.BgElevated,
+		SelectionBg:  selBg,
 		FgBase:       p.FgBase,
 		FgSubtle:     p.FgSubtle,
 		FgMuted:      p.FgMuted,
@@ -199,6 +226,10 @@ func Default() Theme {
 			Padding(0, 2),
 		FilterBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
+			BorderForeground(p.BorderMuted).
+			Padding(0, 1),
+		FilterBoxFocus: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
 			BorderForeground(p.Primary).
 			Padding(0, 1),
 		ComposerBox: lipgloss.NewStyle().
@@ -218,9 +249,19 @@ func Default() Theme {
 			Foreground(p.FgBase).
 			Padding(0, 1),
 		RowSelected: lipgloss.NewStyle().
-			Background(p.SelectionBg).
+			Background(selBg).
 			Foreground(p.FgBase).
 			Bold(true),
+		CardSelected: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(p.Primary).
+			Background(selBg).
+			Padding(0, 1),
+		CardNormal: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(p.BorderMuted).
+			Background(p.BgSurface).
+			Padding(0, 1),
 		KeyChip: lipgloss.NewStyle().
 			Background(p.BgElevated).
 			Foreground(p.Accent).
@@ -254,9 +295,9 @@ func Default() Theme {
 		Key:          lipgloss.NewStyle().Foreground(p.Accent).Bold(true),
 
 		DiffAddFg: diffAddFg,
-		DiffAddBg: blendTint(p.DiffAddBase, p.BgBase, 0.25),
+		DiffAddBg: diffAddBg,
 		DiffDelFg: diffDelFg,
-		DiffDelBg: blendTint(p.DiffDelBase, p.BgBase, 0.22),
+		DiffDelBg: diffDelBg,
 		DiffHunk:  lipgloss.NewStyle().Foreground(p.Info).Bold(true),
 	}
 }
@@ -347,6 +388,9 @@ func Truncate(s string, maxWidth int) string {
 
 // Gradient renders s with a bold horizontal Dolly→Charple gradient.
 func (t Theme) Gradient(s string) string {
+	if t.NoColor {
+		return lipgloss.NewStyle().Bold(true).Render(s)
+	}
 	runes := []rune(s)
 	if len(runes) == 0 {
 		return ""

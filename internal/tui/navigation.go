@@ -26,29 +26,35 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handlePermissionKey(key)
 	case overlaySessions:
 		return m.handleSessionsKey(msg)
+	case overlayChanges:
+		return m.handleChangesKey(key)
+	case overlayTranscriptSearch:
+		return m.handleTranscriptSearchKey(msg)
 	case overlayPalette:
 		return m.handlePaletteKey(msg)
+	case overlayPicker:
+		return m.handlePickerKey(msg)
 	case overlayDoctor:
-		if key == "esc" || key == "enter" || key == "q" || key == "f1" || key == "ctrl+g" {
+		if key == "esc" || key == "enter" || key == "q" || key == "f1" || key == m.cfg.Keybindings.Help {
 			m.overlay = overlayNone
 		}
 		return m, nil
 	case overlayHelp:
-		if key == "esc" || key == "f1" || key == "ctrl+g" || key == "enter" || key == "q" {
+		if key == "esc" || key == "f1" || key == m.cfg.Keybindings.Help || key == "enter" || key == "q" {
 			m.overlay = overlayNone
 		}
 		return m, nil
 	}
 
-	if key == "f1" || key == "ctrl+g" {
+	if key == "f1" || key == m.cfg.Keybindings.Help {
 		m.overlay = overlayHelp
 		return m, nil
 	}
-	if key == "ctrl+k" {
+	if key == m.cfg.Keybindings.Palette {
 		m.openPalette()
 		return m, nil
 	}
-	if key == "ctrl+b" {
+	if key == m.cfg.Keybindings.Files {
 		m.userToggledDirs = true
 		m.dirs.open = !m.dirs.open
 		if !m.dirs.open {
@@ -67,7 +73,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key == "shift+tab" {
 		return m.openAndFocusDirs()
 	}
-	if key == "ctrl+r" {
+	if key == m.cfg.Keybindings.Sessions {
 		return m, m.openSessionsModal()
 	}
 
@@ -79,6 +85,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleLauncherKey(msg)
 	}
 
+	if m.convSearchActive {
+		return m.handleConvSearchKey(msg)
+	}
+
 	switch key {
 	case "ctrl+n":
 		m.agentAvail = refreshAvailability(m.catalog)
@@ -87,12 +97,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeLauncher
 		m.launcherFilter.Focus()
 		return m, nil
-	case "ctrl+d":
+	case m.cfg.Keybindings.Sidebar:
 		m.sidebarOpen = !m.sidebarOpen
 		m.ensureMarkdownRenderer()
 		m.resizeViewports()
 		return m, nil
-	case "ctrl+o":
+	case m.cfg.Keybindings.Tools:
 		m.expandTools = !m.expandTools
 		if s := m.activeSession(); s != nil {
 			m.refreshViewport(s)
@@ -102,6 +112,30 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			label = "tool cards: expanded"
 		}
 		return m, m.setNoticeKind(styles.BadgeKindInfo, label)
+	case m.cfg.Keybindings.Changes:
+		m.openChangesModal()
+		return m, nil
+	case m.cfg.Keybindings.Search:
+		m.openConvSearch()
+		return m, nil
+	case "alt+e":
+		if s := m.activeSession(); s != nil && len(s.queue) > 0 {
+			last := len(s.queue) - 1
+			m.input.SetValue(s.queue[last])
+			m.input.CursorEnd()
+			s.queue = s.queue[:last]
+			m.syncComposerHeight()
+			m.resizeViewports()
+			return m, m.setNoticeKind(styles.BadgeKindInfo, "editing queued prompt")
+		}
+		return m, nil
+	case "alt+d":
+		if s := m.activeSession(); s != nil && len(s.queue) > 0 {
+			s.queue = s.queue[:len(s.queue)-1]
+			m.resizeViewports()
+			return m, m.setNoticeKind(styles.BadgeKindInfo, "removed queued prompt")
+		}
+		return m, nil
 	}
 	return m.handleChatKey(msg)
 }
@@ -233,12 +267,12 @@ func (m Model) handleLauncherKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "tab":
 		return m.openAndFocusDirs()
 	case "ctrl+f":
-		m.installedOnly = !m.installedOnly
+		m.showMissingAgents = !m.showMissingAgents
 		m.filterCatalog()
-		if m.installedOnly {
-			return m, m.setNoticeKind(styles.BadgeKindInfo, "showing installed agents only")
+		if m.showMissingAgents {
+			return m, m.setNoticeKind(styles.BadgeKindInfo, "showing all agents")
 		}
-		return m, m.setNoticeKind(styles.BadgeKindInfo, "showing all agents")
+		return m, m.setNoticeKind(styles.BadgeKindInfo, "collapsed uninstalled agents")
 	case "alt+r":
 		if m.lastSession != nil {
 			return m.resumeStoredSession(*m.lastSession)
@@ -258,15 +292,29 @@ func (m Model) handleLauncherKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.stopAll()
 		return m, tea.Quit
-	case "up", "ctrl+p":
-		if m.launcherCursor > 0 {
-			m.launcherCursor--
-		}
+	case "up":
+		m.moveLauncherCursor(-1, false)
 		return m, nil
-	case "down", "ctrl+n":
-		if m.launcherCursor < len(m.filteredAgents)-1 {
-			m.launcherCursor++
-		}
+	case "down":
+		m.moveLauncherCursor(1, false)
+		return m, nil
+	case "left":
+		m.moveLauncherCursor(-1, true)
+		return m, nil
+	case "right":
+		m.moveLauncherCursor(1, true)
+		return m, nil
+	case "ctrl+p":
+		m.moveLauncherCursor(-1, true)
+		return m, nil
+	case "ctrl+n":
+		m.moveLauncherCursor(1, true)
+		return m, nil
+	case "pgup":
+		m.moveLauncherCursor(-2, false)
+		return m, nil
+	case "pgdown":
+		m.moveLauncherCursor(2, false)
 		return m, nil
 	case "enter":
 		val := strings.TrimSpace(m.launcherFilter.Value())
@@ -280,8 +328,9 @@ func (m Model) handleLauncherKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.filterCatalog()
 			return m.launchSession(a, "", 0, "", m.cwd)
 		}
-		if len(m.filteredAgents) > 0 && m.launcherCursor < len(m.filteredAgents) {
-			a := m.filteredAgents[m.launcherCursor]
+		_, _, ordered, _ := m.launcherGridSections()
+		if len(ordered) > 0 && m.launcherCursor < len(ordered) {
+			a := ordered[m.launcherCursor]
 			return m.launchSession(a, "", 0, "", m.cwd)
 		}
 		return m, nil
@@ -338,9 +387,12 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.activeIdx = idx
 			m.clearNotice()
 			if ss := m.activeSession(); ss != nil {
+				ss.unread = false
 				if ss.dirty {
 					m.refreshViewport(ss)
 				}
+				m.updateCompletions()
+				m.resizeViewports()
 				return m, indexFilesCmd(ss.cwd)
 			}
 		}
@@ -350,15 +402,17 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Completion popups capture navigation keys.
 	if m.atActive && len(m.atMatches) > 0 {
 		switch key {
-		case "up":
-			if m.atCursor > 0 {
-				m.atCursor--
-			}
+		case "up", "ctrl+p":
+			m.moveAtCursor(-1)
 			return m, nil
 		case "down":
-			if m.atCursor < len(m.atMatches)-1 {
-				m.atCursor++
-			}
+			m.moveAtCursor(1)
+			return m, nil
+		case "pgup":
+			m.moveAtCursor(-completionPopupMaxRows)
+			return m, nil
+		case "pgdown":
+			m.moveAtCursor(completionPopupMaxRows)
 			return m, nil
 		case "tab", "enter":
 			m.acceptAtCompletion(m.atMatches[m.atCursor])
@@ -372,15 +426,17 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.slActive && len(m.slMatches) > 0 {
 		switch key {
-		case "up":
-			if m.slCursor > 0 {
-				m.slCursor--
-			}
+		case "up", "ctrl+p":
+			m.moveSlashCursor(-1)
 			return m, nil
 		case "down":
-			if m.slCursor < len(m.slMatches)-1 {
-				m.slCursor++
-			}
+			m.moveSlashCursor(1)
+			return m, nil
+		case "pgup":
+			m.moveSlashCursor(-completionPopupMaxRows)
+			return m, nil
+		case "pgdown":
+			m.moveSlashCursor(completionPopupMaxRows)
 			return m, nil
 		case "tab":
 			sel := m.slMatches[m.slCursor]
@@ -390,26 +446,7 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.resizeViewports()
 			return m, nil
 		case "enter":
-			sel := m.slMatches[m.slCursor]
-			typed := strings.TrimPrefix(strings.TrimSpace(m.input.Value()), "/")
-			if typed != sel.name || sel.hint != "" {
-				suffix := ""
-				if sel.hint != "" {
-					suffix = " "
-				}
-				m.input.SetValue("/" + sel.name + suffix)
-				m.input.CursorEnd()
-				m.slActive = false
-				m.resizeViewports()
-				if sel.hint != "" || !sel.builtin {
-					return m, nil
-				}
-			}
-			m.input.Reset()
-			m.slActive = false
-			m.histIdx = -1
-			m.resizeViewports()
-			return m.submitInput("/" + sel.name)
+			return m.acceptSlashSelection(m.slMatches[m.slCursor])
 		case "esc":
 			m.slActive = false
 			m.resizeViewports()
@@ -542,6 +579,15 @@ func (m Model) handlePermissionKey(key string) (tea.Model, tea.Cmd) {
 		if p.cursor < len(p.opts)-1 {
 			p.cursor++
 		}
+		return m, nil
+	case "pgup", "ctrl+u":
+		p.scroll = max(0, p.scroll-max(3, m.height/3))
+		return m, nil
+	case "pgdown", "ctrl+d":
+		p.scroll += max(3, m.height/3)
+		return m, nil
+	case "f":
+		p.fullscreen = !p.fullscreen
 		return m, nil
 	case "enter":
 		if len(p.opts) > 0 {
@@ -733,16 +779,21 @@ func (m Model) resumeStoredSession(sel store.Session) (tea.Model, tea.Cmd) {
 
 func (m *Model) openPalette() {
 	m.paletteAll = []paletteAction{
+		{id: "model", title: "Switch Model", desc: "Choose active model for current agent", key: "/model"},
+		{id: "mode", title: "Switch Mode", desc: "Choose active session mode", key: "/mode"},
 		{id: "new", title: "New Agent Session", desc: "Open Agent Store", key: "ctrl+n"},
-		{id: "sessions", title: "Browse Sessions", desc: "Search, rename, archive, resume", key: "ctrl+r"},
-		{id: "files", title: "Toggle Files Panel", desc: "Show or hide left file finder", key: "ctrl+b"},
-		{id: "sidebar", title: "Toggle Info Sidebar", desc: "Plan, mode, usage, terminals", key: "ctrl+d"},
-		{id: "tools", title: "Toggle Tool Details", desc: "Expand or collapse tool cards", key: "ctrl+o"},
+		{id: "sessions", title: "Browse Sessions", desc: "Search, rename, archive, resume", key: m.cfg.Keybindings.Sessions},
+		{id: "changes", title: "Changes Panel", desc: "Inspect, copy, or revert ACP file writes", key: m.cfg.Keybindings.Changes},
+		{id: "find", title: "Find in Conversation", desc: "Jump between matches, prompts, errors, tools", key: m.cfg.Keybindings.Search},
+		{id: "search", title: "Search Saved Transcripts", desc: "Full-text search across local SQLite history", key: "/search"},
+		{id: "files", title: "Toggle Files Panel", desc: "Show or hide left file finder", key: m.cfg.Keybindings.Files},
+		{id: "sidebar", title: "Toggle Info Sidebar", desc: "Plan, mode, usage, terminals", key: m.cfg.Keybindings.Sidebar},
+		{id: "tools", title: "Toggle Tool Details", desc: "Expand or collapse tool cards", key: m.cfg.Keybindings.Tools},
 		{id: "thoughts", title: "Toggle Thinking Blocks", desc: "Show or hide agent reasoning", key: "/thoughts"},
 		{id: "copy", title: "Copy Last Reply", desc: "Copy latest assistant text to clipboard", key: "/copy"},
 		{id: "export", title: "Export Conversation", desc: "Save current chat as Markdown", key: "/export"},
 		{id: "doctor", title: "Diagnostics", desc: "Inspect agents, DB, logs, capabilities", key: "/doctor"},
-		{id: "help", title: "Keyboard Shortcuts", desc: "Open help overlay", key: "ctrl+g"},
+		{id: "help", title: "Keyboard Shortcuts", desc: "Open help overlay", key: m.cfg.Keybindings.Help},
 		{id: "quit", title: "Quit Coffin", desc: "Stop agents and exit", key: "ctrl+c"},
 	}
 	m.paletteFilter.SetValue("")
@@ -795,6 +846,10 @@ func (m Model) handlePaletteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) runPaletteAction(id string) (tea.Model, tea.Cmd) {
 	switch id {
+	case "model":
+		return m.submitInput("/model")
+	case "mode":
+		return m.submitInput("/mode")
 	case "new":
 		m.agentAvail = refreshAvailability(m.catalog)
 		m.refreshLastSession()
@@ -804,6 +859,14 @@ func (m Model) runPaletteAction(id string) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "sessions":
 		return m, m.openSessionsModal()
+	case "changes":
+		m.openChangesModal()
+		return m, nil
+	case "find":
+		m.openConvSearch()
+		return m, nil
+	case "search":
+		return m, m.openTranscriptSearch("")
 	case "files":
 		m.userToggledDirs = true
 		m.dirs.open = !m.dirs.open
@@ -842,4 +905,165 @@ func (m Model) runPaletteAction(id string) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	return m, nil
+}
+
+func (m *Model) openChangesModal() {
+	m.changesCursor = 0
+	m.changesScroll = 0
+	m.changesConfirm = ""
+	m.overlay = overlayChanges
+}
+
+func (m Model) handleChangesKey(key string) (tea.Model, tea.Cmd) {
+	s := m.activeSession()
+	switch key {
+	case "esc", "q":
+		m.changesConfirm = ""
+		m.overlay = overlayNone
+		return m, nil
+	case "up", "k":
+		m.changesConfirm = ""
+		if m.changesCursor > 0 {
+			m.changesCursor--
+			m.changesScroll = 0
+		}
+		return m, nil
+	case "down", "j":
+		m.changesConfirm = ""
+		if s != nil && m.changesCursor < len(s.changeOrder)-1 {
+			m.changesCursor++
+			m.changesScroll = 0
+		}
+		return m, nil
+	case "pgup", "ctrl+u":
+		m.changesScroll = max(0, m.changesScroll-max(3, m.height/3))
+		return m, nil
+	case "pgdown", "ctrl+d":
+		m.changesScroll += max(3, m.height/3)
+		return m, nil
+	case "c":
+		if s == nil || len(s.changeOrder) == 0 || m.changesCursor >= len(s.changeOrder) {
+			return m, nil
+		}
+		fc := s.changes[s.changeOrder[m.changesCursor]]
+		diff := m.theme.RenderDiff(fc.path, fc.oldContent, fc.newContent, 120)
+		return m, tea.Batch(tea.SetClipboard(diff), m.setNoticeKind(styles.BadgeKindSuccess, "copied diff for "+fc.path))
+	case "r":
+		if s == nil || len(s.changeOrder) == 0 || m.changesCursor >= len(s.changeOrder) {
+			return m, nil
+		}
+		fc := s.changes[s.changeOrder[m.changesCursor]]
+		if m.changesConfirm != fc.path {
+			m.changesConfirm = fc.path
+			return m, nil
+		}
+		m.changesConfirm = ""
+		if err := m.revertFileChange(s, fc); err != nil {
+			return m, m.setNoticeKind(styles.BadgeKindError, "revert failed: "+err.Error())
+		}
+		return m, m.setNoticeKind(styles.BadgeKindSuccess, "reverted "+fc.path)
+	}
+	return m, nil
+}
+
+func (m *Model) openConvSearch() {
+	m.convSearchActive = true
+	m.convSearchInput.Focus()
+	m.input.Blur()
+	m.updateConvSearch()
+	m.resizeViewports()
+}
+
+func (m Model) handleConvSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	switch key {
+	case "esc":
+		m.convSearchActive = false
+		m.convSearchInput.Blur()
+		m.input.Focus()
+		m.resizeViewports()
+		return m, nil
+	case "tab":
+		m.cycleConvSearchFilter()
+		return m, nil
+	case "enter":
+		m.jumpToConvMatch(1)
+		return m, nil
+	case "shift+enter", "ctrl+p":
+		m.jumpToConvMatch(-1)
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.convSearchInput, cmd = m.convSearchInput.Update(msg)
+	m.updateConvSearch()
+	if len(m.convSearchMatches) > 0 {
+		m.jumpToConvMatch(0)
+	}
+	return m, cmd
+}
+
+func (m *Model) openTranscriptSearch(initial string) tea.Cmd {
+	if m.db == nil {
+		return m.setNotice("session store unavailable")
+	}
+	m.transcriptInput.SetValue(initial)
+	m.transcriptInput.CursorEnd()
+	m.transcriptInput.Focus()
+	m.transcriptCursor = 0
+	m.overlay = overlayTranscriptSearch
+	if strings.TrimSpace(initial) != "" {
+		res, err := m.db.SearchMessages(initial, 40)
+		if err != nil {
+			return m.setNoticeKind(styles.BadgeKindError, "search failed: "+err.Error())
+		}
+		m.transcriptResults = res
+	} else {
+		m.transcriptResults = nil
+	}
+	return nil
+}
+
+func (m Model) handleTranscriptSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	switch key {
+	case "esc":
+		m.overlay = overlayNone
+		return m, nil
+	case "up", "ctrl+p":
+		if m.transcriptCursor > 0 {
+			m.transcriptCursor--
+		}
+		return m, nil
+	case "down", "ctrl+n":
+		if m.transcriptCursor < len(m.transcriptResults)-1 {
+			m.transcriptCursor++
+		}
+		return m, nil
+	case "enter":
+		if len(m.transcriptResults) == 0 || m.transcriptCursor >= len(m.transcriptResults) || m.db == nil {
+			return m, nil
+		}
+		sel := m.transcriptResults[m.transcriptCursor]
+		list, err := m.db.SearchSessions("", true, 100)
+		if err != nil {
+			return m, m.setNoticeKind(styles.BadgeKindError, "load sessions failed: "+err.Error())
+		}
+		for _, ss := range list {
+			if ss.ID == sel.SessionID {
+				return m.resumeStoredSession(ss)
+			}
+		}
+		return m, m.setNotice("session not found")
+	}
+	var cmd tea.Cmd
+	m.transcriptInput, cmd = m.transcriptInput.Update(msg)
+	if m.db != nil {
+		res, err := m.db.SearchMessages(m.transcriptInput.Value(), 40)
+		if err != nil {
+			return m, tea.Batch(cmd, m.setNoticeKind(styles.BadgeKindError, "search failed: "+err.Error()))
+		}
+		m.transcriptResults = res
+		m.transcriptCursor = 0
+	}
+	return m, cmd
 }

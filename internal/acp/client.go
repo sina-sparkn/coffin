@@ -35,10 +35,17 @@ type Client struct {
 	SessionID        string
 	HandshakeTimeout time.Duration
 	Events           chan Event
+	// OnBeforeWrite is optionally invoked before fs/write_text_file overwrites
+	// a project file, providing the pre-write snapshot for revert/diff panels.
+	OnBeforeWrite func(path string, existed bool, oldContent, newContent string)
 
-	Capabilities AgentCapabilities
-	Modes        *SessionModeState
-	AuthMethods  []AuthMethod
+	Capabilities  AgentCapabilities
+	Modes         *SessionModeState
+	Models        *SessionModelState
+	ConfigOptions []ConfigOption
+	modelConfigID string
+	modeConfigID  string
+	AuthMethods   []AuthMethod
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -218,6 +225,20 @@ func (c *Client) handshake() {
 		}
 		c.SessionID = resp.SessionID
 		c.Modes = resp.Modes
+		c.Models = resp.Models
+		c.ConfigOptions = resp.ConfigOptions
+		if len(resp.ConfigOptions) > 0 {
+			if c.Models == nil {
+				c.Models, c.modelConfigID = modelStateFromConfigOptions(resp.ConfigOptions)
+			} else if _, cfgID := modelStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
+				c.modelConfigID = cfgID
+			}
+			if c.Modes == nil {
+				c.Modes, c.modeConfigID = modeStateFromConfigOptions(resp.ConfigOptions)
+			} else if _, cfgID := modeStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
+				c.modeConfigID = cfgID
+			}
+		}
 	} else {
 		if !c.Capabilities.LoadSession {
 			c.emit(Event{Kind: EventError, Err: fmt.Errorf("%s does not support resuming sessions", c.AgentName)})
@@ -238,9 +259,26 @@ func (c *Client) handshake() {
 			return
 		}
 		c.Modes = resp.Modes
+		c.Models = resp.Models
+		c.ConfigOptions = resp.ConfigOptions
+		if len(resp.ConfigOptions) > 0 {
+			if c.Models == nil {
+				c.Models, c.modelConfigID = modelStateFromConfigOptions(resp.ConfigOptions)
+			} else if _, cfgID := modelStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
+				c.modelConfigID = cfgID
+			}
+			if c.Modes == nil {
+				c.Modes, c.modeConfigID = modeStateFromConfigOptions(resp.ConfigOptions)
+			} else if _, cfgID := modeStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
+				c.modeConfigID = cfgID
+			}
+		}
 	}
 	if c.Modes != nil {
-		c.emit(Event{Kind: EventModes, Modes: c.Modes, ModeID: c.Modes.CurrentModeID})
+		c.emit(Event{Kind: EventModes, Modes: c.Modes, ModeID: c.Modes.CurrentModeID, ConfigID: c.modeConfigID})
+	}
+	if c.Models != nil {
+		c.emit(Event{Kind: EventModels, Models: c.Models, ModelID: c.Models.CurrentModelID, ConfigID: c.modelConfigID})
 	}
 	c.emit(Event{Kind: EventReady, SessionID: c.SessionID})
 }
@@ -435,12 +473,63 @@ func (c *Client) Cancel() error {
 	return c.notify("session/cancel", map[string]any{"sessionId": c.SessionID})
 }
 
-// SetMode switches the agent's active session mode.
+// SetMode switches the agent's active session mode via session/set_mode or
+// session/set_config_option when modes came from configOptions.
 func (c *Client) SetMode(ctx context.Context, modeID string) error {
+	if c.modeConfigID != "" {
+		var resp SetConfigOptionResponse
+		err := c.call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": c.SessionID,
+			"configId":  c.modeConfigID,
+			"value":     modeID,
+		}, &resp)
+		if err == nil {
+			c.applyConfigOptions(resp.ConfigOptions)
+		}
+		return err
+	}
 	return c.call(ctx, "session/set_mode", map[string]any{
 		"sessionId": c.SessionID,
 		"modeId":    modeID,
 	}, nil)
+}
+
+// SetModel switches the agent's active model via session/set_config_option
+// (ACP v1 standard) or legacy session/set_model.
+func (c *Client) SetModel(ctx context.Context, modelID string) error {
+	if c.modelConfigID != "" {
+		var resp SetConfigOptionResponse
+		err := c.call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": c.SessionID,
+			"configId":  c.modelConfigID,
+			"value":     modelID,
+		}, &resp)
+		if err == nil {
+			c.applyConfigOptions(resp.ConfigOptions)
+		}
+		return err
+	}
+	return c.call(ctx, "session/set_model", map[string]any{
+		"sessionId": c.SessionID,
+		"modelId":   modelID,
+	}, nil)
+}
+
+func (c *Client) applyConfigOptions(opts []ConfigOption) {
+	if len(opts) == 0 {
+		return
+	}
+	c.ConfigOptions = opts
+	if ms, cfgID := modelStateFromConfigOptions(opts); ms != nil {
+		c.Models = ms
+		c.modelConfigID = cfgID
+		c.emit(Event{Kind: EventModels, Models: ms, ModelID: ms.CurrentModelID, ConfigID: cfgID})
+	}
+	if modes, cfgID := modeStateFromConfigOptions(opts); modes != nil {
+		c.Modes = modes
+		c.modeConfigID = cfgID
+		c.emit(Event{Kind: EventModes, Modes: modes, ModeID: modes.CurrentModeID, ConfigID: cfgID})
+	}
 }
 
 // Stop terminates the agent subprocess tree and any active managed terminals.
@@ -628,12 +717,38 @@ func (c *Client) handleIncoming(msg rpcMessage) {
 }
 
 func (c *Client) handleSessionUpdate(raw json.RawMessage) {
+	var head struct {
+		SessionUpdate string         `json:"sessionUpdate"`
+		ConfigOptions []ConfigOption `json:"configOptions,omitempty"`
+	}
+	if json.Unmarshal(raw, &head) == nil && head.SessionUpdate == "config_option_update" && len(head.ConfigOptions) > 0 {
+		c.applyConfigOptions(head.ConfigOptions)
+		return
+	}
 	ev, ok := ParseSessionUpdate(raw)
 	if !ok {
 		return
 	}
 	if ev.Kind == EventToolCall || ev.Kind == EventToolCallUpdate {
 		ev.ToolCall = c.mergeToolCall(ev.ToolCall)
+	}
+	if ev.Kind == EventModels {
+		c.Models = ev.Models
+		if ev.ConfigID != "" {
+			c.modelConfigID = ev.ConfigID
+		}
+	}
+	if ev.Kind == EventModel && c.Models != nil {
+		c.Models.CurrentModelID = ev.ModelID
+	}
+	if ev.Kind == EventModes {
+		c.Modes = ev.Modes
+		if ev.ConfigID != "" {
+			c.modeConfigID = ev.ConfigID
+		}
+	}
+	if ev.Kind == EventMode && c.Modes != nil {
+		c.Modes.CurrentModeID = ev.ModeID
 	}
 	c.emit(ev)
 }
