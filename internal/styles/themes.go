@@ -10,11 +10,12 @@ import (
 )
 
 // LightPalette returns a high-legibility light-background Charmtone palette.
+// Uses a single brand accent (Charple); semantic hues are reserved strictly for state.
 func LightPalette() Palette {
 	return Palette{
 		Primary:      tone.Charple,
-		Secondary:    tone.Plum,
-		Accent:       tone.Sapphire,
+		Secondary:    tone.Charple,
+		Accent:       tone.Charple,
 		Focus:        tone.Charple,
 		SelectionBg:  tone.Steam,
 		BgBase:       tone.Salt,
@@ -23,7 +24,7 @@ func LightPalette() Palette {
 		FgBase:       tone.Pepper,
 		FgSubtle:     tone.Char,
 		FgMuted:      tone.Iron,
-		FgMostSubtle: tone.Oyster,
+		FgMostSubtle: tone.Iron,
 		OnPrimary:    tone.Salt,
 		Success:      tone.Spinach,
 		Warning:      tone.Yam,
@@ -32,7 +33,7 @@ func LightPalette() Palette {
 		Info:         tone.Sapphire,
 		Border:       tone.Charple,
 		BorderMuted:  tone.Squid,
-		ShellAccent:  tone.Hazy,
+		ShellAccent:  tone.Sapphire,
 		DiffAddFg:    tone.Spinach,
 		DiffAddBase:  tone.Guac,
 		DiffDelFg:    tone.Chili,

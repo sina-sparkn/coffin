@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"coffin/internal/acp"
 	"coffin/internal/agents"
@@ -33,12 +33,21 @@ func TestResponsiveViewportMatrix(t *testing.T) {
 		m := New(Options{CWD: root})
 		next, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
 		m = next.(Model)
+		if m.dirs.open {
+			t.Errorf("%dx%d: expected dirs hidden on launcher by default", sz.w, sz.h)
+		}
+		// In chat mode, dirs auto-open on wide terminals (>=100 cols) and stay collapsed below 100.
+		m.mode = modeChat
+		next, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		m = next.(Model)
 		if sz.w < 100 && m.dirs.open {
-			t.Errorf("%dx%d: expected dirs auto-collapsed on narrow terminal", sz.w, sz.h)
+			t.Errorf("%dx%d: expected dirs auto-collapsed on narrow chat terminal", sz.w, sz.h)
 		}
 		if sz.w >= 100 && !m.dirs.open {
-			t.Errorf("%dx%d: expected dirs open on wide terminal", sz.w, sz.h)
+			t.Errorf("%dx%d: expected dirs open on wide chat terminal", sz.w, sz.h)
 		}
+		m.mode = modeLauncher
+		m.dirs.open = false
 		view := m.View().Content
 		if view == "" {
 			t.Fatalf("%dx%d: empty launcher view", sz.w, sz.h)
@@ -71,7 +80,7 @@ func TestCommandPaletteAndDoctor(t *testing.T) {
 		t.Fatalf("expected palette enter to open diagnostics modal")
 	}
 	view := m.View().Content
-	if !strings.Contains(view, "DIAGNOSTICS") || !strings.Contains(view, "ACP protocol") {
+	if !strings.Contains(strings.ToUpper(view), "DIAGNOSTICS") || !strings.Contains(view, "ACP protocol") {
 		t.Fatalf("unexpected diagnostics view:\n%s", view)
 	}
 }

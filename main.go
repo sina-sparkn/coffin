@@ -281,6 +281,13 @@ func runTUI(cwd string, initAgent *agents.Agent, cfg *config.Config, cfgErr erro
 		Notice:       notice,
 	})
 	p := tea.NewProgram(m)
-	_, err = p.Run()
+	finalModel, err := p.Run()
+	if err == nil {
+		if fm, ok := finalModel.(tui.Model); ok {
+			if banner := fm.Farewell(); banner != "" {
+				fmt.Println("\n" + banner + "\n")
+			}
+		}
+	}
 	return err
 }

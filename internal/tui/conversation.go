@@ -135,7 +135,7 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 		if expandTools {
 			maxRunes = 8000
 		}
-		out = truncateRunes(out, maxRunes, "\n… (truncated — press ctrl+o to expand)")
+		out = truncateRunes(out, maxRunes, "\n… (truncated)")
 		return t.ShellBlock.Width(width).Render(badge + "\n" + t.Subtle.Render(out))
 
 	case blockError:
@@ -212,7 +212,7 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 			if c.Content != nil && c.Content.Text != "" {
 				txt := strings.TrimSpace(c.Content.Text)
 				if !expanded {
-					txt = truncateRunes(txt, bodyLimit, "\n… (ctrl+o to expand)")
+					txt = truncateRunes(txt, bodyLimit, "\n… (truncated)")
 				} else {
 					txt = truncateRunes(txt, bodyLimit, "\n… (truncated)")
 				}

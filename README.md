@@ -181,10 +181,7 @@ Agent-advertised slash commands received via ACP `available_commands_update` als
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Package layout and invariants
 - [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — Charmtone tokens, spacing, components, and responsive rules
-- [docs/PRODUCT_AUDIT.md](docs/PRODUCT_AUDIT.md) — Initial product & technical audit
-- [docs/RELIABILITY_AUDIT.md](docs/RELIABILITY_AUDIT.md) — Deep reliability audit and ignored-error review
-- [docs/IMPLEMENTATION_ROADMAP.md](docs/IMPLEMENTATION_ROADMAP.md) — Transformation phases and status
-- [docs/IMPLEMENTATION_REPORT.md](docs/IMPLEMENTATION_REPORT.md) — Hardening changes and verification report
+- [docs/AUDIT.md](docs/AUDIT.md) — Consolidated ACP wire verification, reliability hardening, and limitations
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) — Version history
 
 ---

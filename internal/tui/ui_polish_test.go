@@ -104,7 +104,7 @@ func TestLauncherToadGridSectionsAndNavigation(t *testing.T) {
 	m.showMissingAgents = true
 
 	view := stripTestANSI(m.View().Content)
-	for _, want := range []string{"Recommended", "Coding agents", "▄▀▀▀▀"} {
+	for _, want := range []string{"RECOMMENDED", "CODING AGENTS", "▄▀▀▀▀"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected Toad-style launcher section/logo %q:\n%s", want, view)
 		}
@@ -127,7 +127,7 @@ func TestLauncherToadGridSectionsAndNavigation(t *testing.T) {
 	_, _, ordered, _ := m.launcherGridSections()
 	m.launcherCursor = len(ordered) - 1
 	scrolled := stripTestANSI(m.View().Content)
-	if !strings.Contains(scrolled, "Chat & Assistants") {
+	if !strings.Contains(scrolled, "CHAT & ASSISTANTS") {
 		t.Fatalf("expected Chat & Assistants visible when scrolled to bottom:\n%s", scrolled)
 	}
 }
@@ -174,8 +174,8 @@ func TestSlashModelEnterAndClickOpenPicker(t *testing.T) {
 	popH := m.popupLines()
 	bottomH := 1 + (m.composerInputHeight() + 2)
 	popTop := (m.height - bottomH - 1) - popH + 1
-	// Click row 0 inside popup (border top + header = +2).
-	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 4, Y: popTop + 2})
+	// Click row 0 inside popup (border top + header + blank spacer = +3).
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 4, Y: popTop + 3})
 	m = next.(Model)
 	if m.overlay != overlayPicker || m.pickerKind != pickerModel {
 		t.Fatalf("expected clicking /model in popup to open model picker overlay, got overlay=%d kind=%d", m.overlay, m.pickerKind)
@@ -195,8 +195,8 @@ func TestAgentSlashModelForwardedWhenNoACPModels(t *testing.T) {
 
 	m.input.SetValue("/model")
 	m.updateCompletions()
-	if len(m.slMatches) != 1 || m.slMatches[0].builtin {
-		t.Fatalf("expected single forwarded agent /model entry, got %+v", m.slMatches)
+	if len(m.slMatches) != 2 || !m.slMatches[0].builtin || m.slMatches[1].builtin {
+		t.Fatalf("expected both builtin and agent /model entries on collision, got %+v", m.slMatches)
 	}
 }
 

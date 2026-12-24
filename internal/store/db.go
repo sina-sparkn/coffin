@@ -60,6 +60,11 @@ func Open(path string) (*DB, error) {
 	} else if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	// Pre-create DB file with 0600 permissions so transcripts are never world-readable.
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		_ = f.Close()
+	}
+	_ = os.Chmod(path, 0o600)
 	conn, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
@@ -114,6 +119,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 	if err := tx.Commit(); err != nil {
 		_ = conn.Close()
 		return nil, err
+	}
+	// Enforce 0600 on SQLite sidecar files (WAL/SHM) if present.
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if _, statErr := os.Stat(p); statErr == nil {
+			_ = os.Chmod(p, 0o600)
+		}
 	}
 	return &DB{conn: conn}, nil
 }
@@ -241,6 +252,42 @@ func (d *DB) DeleteSession(id int64) error {
 	return err
 }
 
+// FindSessionByAgentID looks up the most recent session matching agent identity and session ID.
+func (d *DB) FindSessionByAgentID(identity, agentSessionID string) (*Session, error) {
+	if identity == "" || agentSessionID == "" {
+		return nil, nil
+	}
+	rows, err := d.conn.Query(
+		`SELECT id, agent, agent_identity, agent_session_id, title, protocol, prompt_count, meta_json, archived, created_at, last_used
+		 FROM sessions WHERE agent_identity = ? AND agent_session_id = ? ORDER BY last_used DESC LIMIT 1`,
+		identity, agentSessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	var s Session
+	var metaJSON string
+	var archived int
+	if err := rows.Scan(&s.ID, &s.Agent, &s.AgentIdentity, &s.AgentSessionID, &s.Title, &s.Protocol, &s.PromptCount, &metaJSON, &archived, &s.CreatedAt, &s.LastUsed); err != nil {
+		return nil, err
+	}
+	var m sessionMeta
+	if strings.TrimSpace(metaJSON) != "" {
+		if err := json.Unmarshal([]byte(metaJSON), &m); err != nil {
+			return nil, fmt.Errorf("decode metadata for session %d: %w", s.ID, err)
+		}
+	}
+	s.CWD = m.CWD
+	s.Command = m.Command
+	s.Archived = archived != 0
+	return &s, rows.Err()
+}
+
+// ListSessions returns non-archived sessions sorted by recency.
 func (d *DB) ListSessions(limit int) ([]Session, error) {
 	return d.SearchSessions("", false, limit)
 }

@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"coffin/internal/acp"
 	"coffin/internal/styles"
@@ -62,7 +62,7 @@ func TestPermissionModalRenderAndDropOnClose(t *testing.T) {
 		reply: make(chan acp.RequestPermissionOutcome, 1),
 	}
 	out := renderPermissionModal(th, p, 2, 100, 30)
-	if !strings.Contains(out, "PERMISSION REQUIRED") || !strings.Contains(out, "1/2") || !strings.Contains(out, "Allow once") || !strings.Contains(out, "[a]") {
+	if !strings.Contains(strings.ToUpper(out), "PERMISSION REQUIRED") || !strings.Contains(out, "1/2") || !strings.Contains(out, "Allow once") || !strings.Contains(out, "[a]") {
 		t.Fatalf("unexpected permission modal:\n%s", out)
 	}
 
@@ -141,6 +141,17 @@ func TestDirFinderNavigationAndHelpShortcut(t *testing.T) {
 	m := New(Options{CWD: root})
 	m.width = 110
 	m.height = 30
+	// Folder viewfinder is hidden on the launcher until explicitly opened with tab / ctrl+b.
+	if strings.Contains(m.View().Content, "FILES") {
+		t.Fatalf("expected FILES panel hidden by default on launcher:\n%s", m.View().Content)
+	}
+
+	// Focus & open dir finder with tab.
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	if !m.dirs.open || !m.dirs.focused {
+		t.Fatal("expected tab to open and focus directory finder")
+	}
 	view := m.View().Content
 	if !strings.Contains(view, "FILES") || !strings.Contains(view, "alpha") || !strings.Contains(view, "beta") || !strings.Contains(view, "main.go") {
 		t.Fatalf("expected left file & directory finder in launcher view:\n%s", view)
@@ -152,12 +163,7 @@ func TestDirFinderNavigationAndHelpShortcut(t *testing.T) {
 		t.Fatalf("expected .git hidden from directory finder")
 	}
 
-	// Focus dir finder with tab, filter to beta, enter to switch cwd.
-	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
-	m = next.(Model)
-	if !m.dirs.focused {
-		t.Fatal("expected tab to focus directory finder")
-	}
+	// Filter to beta, enter to switch cwd.
 	m.dirs.filter.SetValue("bet")
 	m.dirs.applyFilter()
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})

@@ -38,14 +38,30 @@ type Client struct {
 	// OnBeforeWrite is optionally invoked before fs/write_text_file overwrites
 	// a project file, providing the pre-write snapshot for revert/diff panels.
 	OnBeforeWrite func(path string, existed bool, oldContent, newContent string)
+	// OnTerminalPolicyAlways is invoked when the user chooses "allow_always"
+	// on a terminal/create confirmation dialog so the frontend can persist it.
+	OnTerminalPolicyAlways func()
 
-	Capabilities  AgentCapabilities
-	Modes         *SessionModeState
-	Models        *SessionModelState
-	ConfigOptions []ConfigOption
-	modelConfigID string
-	modeConfigID  string
-	AuthMethods   []AuthMethod
+	termPolicyMu     sync.Mutex
+	terminalPolicy   string // "ask" (default), "session", "always"
+	termSessionAllow bool
+
+	Capabilities    AgentCapabilities
+	AgentInfo       *Implementation
+	TierName        string
+	Modes           *SessionModeState
+	Models          *SessionModelState
+	ThoughtLevels   *SessionThoughtState
+	ConfigOptions   []ConfigOption
+	modelConfigID   string
+	modeConfigID    string
+	thoughtConfigID string
+	AuthMethods     []AuthMethod
+
+	cmdMu              sync.Mutex
+	commands           []AvailableCommand
+	commandsFromUpdate bool
+	resumedVia         string
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -201,8 +217,10 @@ func (c *Client) handshake() {
 		return
 	}
 	c.Capabilities = initResp.AgentCapabilities
+	c.AgentInfo = initResp.AgentInfo
 	c.AuthMethods = initResp.AuthMethods
 
+	var setupCommands []AvailableCommand
 	if c.SessionID == "" {
 		var resp NewSessionResponse
 		err = c.call(hsCtx, "session/new", NewSessionParams{
@@ -227,6 +245,8 @@ func (c *Client) handshake() {
 		c.Modes = resp.Modes
 		c.Models = resp.Models
 		c.ConfigOptions = resp.ConfigOptions
+		c.TierName = extractAntigravityTier(resp.Meta)
+		setupCommands = resp.AvailableCommands
 		if len(resp.ConfigOptions) > 0 {
 			if c.Models == nil {
 				c.Models, c.modelConfigID = modelStateFromConfigOptions(resp.ConfigOptions)
@@ -238,9 +258,48 @@ func (c *Client) handshake() {
 			} else if _, cfgID := modeStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
 				c.modeConfigID = cfgID
 			}
+			c.ThoughtLevels, c.thoughtConfigID = thoughtStateFromConfigOptions(resp.ConfigOptions)
+		}
+	} else if c.Capabilities.CanResumeSession() {
+		var resp ResumeSessionResponse
+		err = c.call(hsCtx, "session/resume", ResumeSessionParams{
+			CWD:        c.ProjectRoot,
+			MCPServers: []McpServer{},
+			SessionID:  c.SessionID,
+		}, &resp)
+		if err != nil {
+			if !isStopped(c.stopCh) {
+				c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/resume failed: %w", err)})
+				c.Stop()
+			}
+			return
+		}
+		if resp.SessionID != "" {
+			c.SessionID = resp.SessionID
+		}
+		c.cmdMu.Lock()
+		c.resumedVia = "resume"
+		c.cmdMu.Unlock()
+		c.Modes = resp.Modes
+		c.Models = resp.Models
+		c.ConfigOptions = resp.ConfigOptions
+		c.TierName = extractAntigravityTier(resp.Meta)
+		setupCommands = resp.AvailableCommands
+		if len(resp.ConfigOptions) > 0 {
+			if c.Models == nil {
+				c.Models, c.modelConfigID = modelStateFromConfigOptions(resp.ConfigOptions)
+			} else if _, cfgID := modelStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
+				c.modelConfigID = cfgID
+			}
+			if c.Modes == nil {
+				c.Modes, c.modeConfigID = modeStateFromConfigOptions(resp.ConfigOptions)
+			} else if _, cfgID := modeStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
+				c.modeConfigID = cfgID
+			}
+			c.ThoughtLevels, c.thoughtConfigID = thoughtStateFromConfigOptions(resp.ConfigOptions)
 		}
 	} else {
-		if !c.Capabilities.LoadSession {
+		if !c.Capabilities.CanLoadSession() {
 			c.emit(Event{Kind: EventError, Err: fmt.Errorf("%s does not support resuming sessions", c.AgentName)})
 			c.Stop()
 			return
@@ -258,9 +317,14 @@ func (c *Client) handshake() {
 			}
 			return
 		}
+		c.cmdMu.Lock()
+		c.resumedVia = "load"
+		c.cmdMu.Unlock()
 		c.Modes = resp.Modes
 		c.Models = resp.Models
 		c.ConfigOptions = resp.ConfigOptions
+		c.TierName = extractAntigravityTier(resp.Meta)
+		setupCommands = resp.AvailableCommands
 		if len(resp.ConfigOptions) > 0 {
 			if c.Models == nil {
 				c.Models, c.modelConfigID = modelStateFromConfigOptions(resp.ConfigOptions)
@@ -272,6 +336,18 @@ func (c *Client) handshake() {
 			} else if _, cfgID := modeStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
 				c.modeConfigID = cfgID
 			}
+			c.ThoughtLevels, c.thoughtConfigID = thoughtStateFromConfigOptions(resp.ConfigOptions)
+		}
+	}
+	if len(setupCommands) > 0 {
+		c.cmdMu.Lock()
+		useSetup := !c.commandsFromUpdate
+		if useSetup {
+			c.commands = setupCommands
+		}
+		c.cmdMu.Unlock()
+		if useSetup {
+			c.emit(Event{Kind: EventCommands, Commands: setupCommands})
 		}
 	}
 	if c.Modes != nil {
@@ -279,6 +355,9 @@ func (c *Client) handshake() {
 	}
 	if c.Models != nil {
 		c.emit(Event{Kind: EventModels, Models: c.Models, ModelID: c.Models.CurrentModelID, ConfigID: c.modelConfigID})
+	}
+	if c.ThoughtLevels != nil {
+		c.emit(Event{Kind: EventThoughtLevels, ThoughtLevels: c.ThoughtLevels, ThoughtLevel: c.ThoughtLevels.CurrentLevelID, ConfigID: c.thoughtConfigID})
 	}
 	c.emit(Event{Kind: EventReady, SessionID: c.SessionID})
 }
@@ -454,6 +533,43 @@ func (c *Client) notify(method string, params any) error {
 	return c.writeJSON(rpcMessage{JSONRPC: "2.0", Method: method, Params: rawParams})
 }
 
+// ResumedVia returns "resume", "load", or "" depending on how the session was opened.
+func (c *Client) ResumedVia() string {
+	c.cmdMu.Lock()
+	defer c.cmdMu.Unlock()
+	return c.resumedVia
+}
+
+// ListSessions calls ACP session/list with optional cwd filter and pagination cursor.
+func (c *Client) ListSessions(ctx context.Context, cwd, cursor string) (ListSessionsResponse, error) {
+	var resp ListSessionsResponse
+	err := c.call(ctx, "session/list", ListSessionsParams{CWD: cwd, Cursor: cursor}, &resp)
+	return resp, err
+}
+
+// ListAllSessions fetches up to maxPages pages of sessions from session/list.
+func (c *Client) ListAllSessions(ctx context.Context, cwd string, maxPages int) ([]SessionInfo, error) {
+	if maxPages <= 0 {
+		maxPages = 10
+	}
+	var out []SessionInfo
+	seenCursors := make(map[string]bool)
+	cursor := ""
+	for page := 0; page < maxPages; page++ {
+		resp, err := c.ListSessions(ctx, cwd, cursor)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, resp.Sessions...)
+		if resp.NextCursor == "" || seenCursors[resp.NextCursor] {
+			break
+		}
+		seenCursors[resp.NextCursor] = true
+		cursor = resp.NextCursor
+	}
+	return out, nil
+}
+
 // SendPrompt builds content blocks (with @path embedding) and calls session/prompt.
 func (c *Client) SendPrompt(ctx context.Context, text string) (PromptResponse, error) {
 	blocks := BuildPrompt(c.ProjectRoot, text)
@@ -515,6 +631,42 @@ func (c *Client) SetModel(ctx context.Context, modelID string) error {
 	}, nil)
 }
 
+// SetThoughtLevel switches the agent's thinking/effort level via session/set_config_option.
+func (c *Client) SetThoughtLevel(ctx context.Context, levelID string) error {
+	cfgID := c.thoughtConfigID
+	if cfgID == "" {
+		cfgID = "thought_level"
+	}
+	var resp SetConfigOptionResponse
+	err := c.call(ctx, "session/set_config_option", map[string]any{
+		"sessionId": c.SessionID,
+		"configId":  cfgID,
+		"value":     levelID,
+	}, &resp)
+	if err == nil {
+		c.applyConfigOptions(resp.ConfigOptions)
+	}
+	return err
+}
+
+// CloseSession sends session/close when supported by the agent.
+func (c *Client) CloseSession(ctx context.Context) error {
+	if c.SessionID == "" || !c.Capabilities.CanCloseSession() {
+		return nil
+	}
+	return c.call(ctx, "session/close", map[string]any{"sessionId": c.SessionID}, nil)
+}
+
+// ForkSession forks the current session via session/fork when supported.
+func (c *Client) ForkSession(ctx context.Context, cwd string) (string, error) {
+	if c.SessionID == "" || !c.Capabilities.CanForkSession() {
+		return "", errors.New("agent does not support session/fork")
+	}
+	var resp ForkSessionResponse
+	err := c.call(ctx, "session/fork", ForkSessionParams{SessionID: c.SessionID, CWD: cwd}, &resp)
+	return resp.SessionID, err
+}
+
 func (c *Client) applyConfigOptions(opts []ConfigOption) {
 	if len(opts) == 0 {
 		return
@@ -529,6 +681,11 @@ func (c *Client) applyConfigOptions(opts []ConfigOption) {
 		c.Modes = modes
 		c.modeConfigID = cfgID
 		c.emit(Event{Kind: EventModes, Modes: modes, ModeID: modes.CurrentModeID, ConfigID: cfgID})
+	}
+	if ts, cfgID := thoughtStateFromConfigOptions(opts); ts != nil {
+		c.ThoughtLevels = ts
+		c.thoughtConfigID = cfgID
+		c.emit(Event{Kind: EventThoughtLevels, ThoughtLevels: ts, ThoughtLevel: ts.CurrentLevelID, ConfigID: cfgID})
 	}
 }
 
@@ -591,6 +748,107 @@ func (c *Client) reply(id json.RawMessage, result any, rpcErr *RPCError) {
 		}
 	}
 	_ = c.writeJSON(msg)
+}
+
+// SetTerminalPolicy configures confirmation policy for terminal/create
+// ("ask", "session", or "always"). Default is "ask".
+func (c *Client) SetTerminalPolicy(policy string) {
+	c.termPolicyMu.Lock()
+	defer c.termPolicyMu.Unlock()
+	p := strings.ToLower(strings.TrimSpace(policy))
+	if p == "" {
+		p = "ask"
+	}
+	c.terminalPolicy = p
+	c.termSessionAllow = p == "session" || p == "always"
+}
+
+func (c *Client) formatTerminalCommand(p TerminalCreateParams) string {
+	parts := make([]string, 0, 1+len(p.Args))
+	parts = append(parts, p.Command)
+	for _, a := range p.Args {
+		if strings.ContainsAny(a, " \t\n\"'") {
+			parts = append(parts, strconv.Quote(a))
+		} else {
+			parts = append(parts, a)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func (c *Client) confirmTerminalCreate(msgID json.RawMessage, p TerminalCreateParams) (bool, error) {
+	if strings.TrimSpace(p.Command) == "" {
+		return false, errors.New("empty command")
+	}
+	cwd := c.ProjectRoot
+	if p.CWD != "" {
+		resolved, err := ResolveWithinRoot(c.ProjectRoot, p.CWD)
+		if err != nil {
+			return false, err
+		}
+		cwd = resolved
+	}
+	c.termPolicyMu.Lock()
+	allowed := c.terminalPolicy == "always" || c.terminalPolicy == "session" || c.termSessionAllow
+	c.termPolicyMu.Unlock()
+	if allowed {
+		return true, nil
+	}
+
+	fullCmd := c.formatTerminalCommand(p)
+	dangerLevel, dangerReason := ClassifyCommand(p.Command, p.Args)
+	replyCh := make(chan RequestPermissionOutcome, 1)
+	c.emit(Event{
+		Kind:   EventPermission,
+		PermID: "term-" + normalizeID(msgID),
+		PermOpts: []PermissionOption{
+			{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
+			{OptionID: "allow_session", Name: "Allow for session", Kind: "allow_session"},
+			{OptionID: "allow_always", Name: "Allow always (save to config)", Kind: "allow_always"},
+			{OptionID: "reject_once", Name: "Reject", Kind: "reject_once"},
+		},
+		ToolCall: ToolCall{
+			ToolCallID: "term-" + normalizeID(msgID),
+			Title:      "Run terminal command: " + fullCmd,
+			Kind:       "execute",
+			RawInput: map[string]any{
+				"command": fullCmd,
+				"cwd":     cwd,
+				"risk":    string(dangerLevel) + " (" + dangerReason + ")",
+			},
+		},
+		PermReply: replyCh,
+	})
+	select {
+	case outcome := <-replyCh:
+		if outcome.Outcome != "selected" {
+			return false, nil
+		}
+		switch outcome.OptionID {
+		case "allow_once":
+			return true, nil
+		case "allow_session":
+			c.termPolicyMu.Lock()
+			c.termSessionAllow = true
+			c.termPolicyMu.Unlock()
+			return true, nil
+		case "allow_always":
+			c.termPolicyMu.Lock()
+			c.terminalPolicy = "always"
+			c.termSessionAllow = true
+			c.termPolicyMu.Unlock()
+			if c.OnTerminalPolicyAlways != nil {
+				c.OnTerminalPolicyAlways()
+			}
+			return true, nil
+		default:
+			return false, nil
+		}
+	case <-c.stopCh:
+		return false, errors.New("agent stopped")
+	case <-c.ctx.Done():
+		return false, c.ctx.Err()
+	}
 }
 
 func (c *Client) handleIncoming(msg rpcMessage) {
@@ -656,6 +914,15 @@ func (c *Client) handleIncoming(msg rpcMessage) {
 		var params TerminalCreateParams
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			c.reply(msg.ID, nil, &RPCError{Code: -32602, Message: err.Error()})
+			return
+		}
+		ok, err := c.confirmTerminalCreate(msg.ID, params)
+		if err != nil {
+			c.reply(msg.ID, nil, &RPCError{Code: -32000, Message: err.Error()})
+			return
+		}
+		if !ok {
+			c.reply(msg.ID, nil, &RPCError{Code: -32000, Message: "terminal command rejected by user"})
 			return
 		}
 		tid, err := c.terminalCreate(params)
@@ -728,6 +995,12 @@ func (c *Client) handleSessionUpdate(raw json.RawMessage) {
 	ev, ok := ParseSessionUpdate(raw)
 	if !ok {
 		return
+	}
+	if ev.Kind == EventCommands {
+		c.cmdMu.Lock()
+		c.commands = ev.Commands
+		c.commandsFromUpdate = true
+		c.cmdMu.Unlock()
 	}
 	if ev.Kind == EventToolCall || ev.Kind == EventToolCallUpdate {
 		ev.ToolCall = c.mergeToolCall(ev.ToolCall)

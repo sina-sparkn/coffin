@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	"github.com/aymanbagabas/go-udiff"
 	"coffin/internal/acp"
 	"coffin/internal/styles"
+	"github.com/aymanbagabas/go-udiff"
 )
 
 type fileChange struct {
@@ -72,11 +72,32 @@ func (m *Model) revertFileChange(s *session, fc *fileChange) error {
 		return err
 	}
 	if !fc.existed {
+		data, err := os.ReadFile(resolved)
+		if err != nil {
+			if os.IsNotExist(err) {
+				fc.reverted = true
+				return nil
+			}
+			return err
+		}
+		if string(data) != fc.newContent {
+			return fmt.Errorf("%s was modified after the agent's write — refusing to delete", fc.path)
+		}
 		if err := os.Remove(resolved); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		fc.reverted = true
 		return nil
+	}
+	current, err := os.ReadFile(resolved)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("%s was removed after the agent's write — refusing to overwrite", fc.path)
+		}
+		return err
+	}
+	if string(current) != fc.newContent {
+		return fmt.Errorf("%s was modified after the agent's write — refusing to overwrite", fc.path)
 	}
 	if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
 		return err
@@ -103,8 +124,12 @@ func (m *Model) revertFileChange(s *session, fc *fileChange) error {
 	return nil
 }
 
-func renderChangesModal(t styles.Theme, s *session, cursor, scroll int, confirmPath string, width, height int) string {
-	boxW := modalBoxWidth(width, 108)
+func renderChangesModal(t styles.Theme, s *session, cursor, scroll int, confirmPath string, sideBySide bool, width, height int) string {
+	desired := 108
+	if sideBySide && width >= 100 {
+		desired = max(108, width-4)
+	}
+	boxW := modalBoxWidth(width, desired)
 	innerW := max(16, boxW-6)
 
 	var lines []string
@@ -112,9 +137,9 @@ func renderChangesModal(t styles.Theme, s *session, cursor, scroll int, confirmP
 	if s != nil {
 		count = len(s.changeOrder)
 	}
-	lines = append(lines, t.BadgeInfo.Render("CHANGES")+" "+t.BadgeSubtle.Render(fmt.Sprintf("%d files", count)))
+	lines = append(lines, t.DialogTitleBar("Changes", innerW, fmt.Sprintf("%d files", count)))
 	lines = append(lines, t.Muted.Render(styles.Truncate("Tracks ACP fs/write_text_file writes only (shell edits are not tracked).", innerW)))
-	lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, innerW)))
+	lines = append(lines, "")
 
 	if s == nil || len(s.changeOrder) == 0 {
 		lines = append(lines, t.Muted.Render("No files written in this session yet."))
@@ -162,6 +187,9 @@ func renderChangesModal(t styles.Theme, s *session, cursor, scroll int, confirmP
 		sel := s.changes[s.changeOrder[cursor]]
 		lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, innerW)))
 		diffRaw := t.RenderDiff(sel.path, sel.oldContent, sel.newContent, innerW)
+		if sideBySide && innerW >= 80 {
+			diffRaw = t.RenderSideBySideDiff(sel.path, sel.oldContent, sel.newContent, innerW)
+		}
 		diffLines := strings.Split(diffRaw, "\n")
 		viewH := max(3, height-len(lines)-6)
 		if scroll > max(0, len(diffLines)-viewH) {
@@ -171,15 +199,18 @@ func renderChangesModal(t styles.Theme, s *session, cursor, scroll int, confirmP
 			scroll = 0
 		}
 		dEnd := min(len(diffLines), scroll+viewH)
-		lines = append(lines, diffLines[scroll:dEnd]...)
+		shown := diffLines[scroll:dEnd]
+		if bar := t.RenderScrollbar(len(diffLines), viewH, scroll, len(shown)); bar != nil && innerW > 16 {
+			shown = styles.AttachScrollbar(shown, bar, innerW-1)
+		}
+		lines = append(lines, shown...)
 		if len(diffLines) > viewH {
 			lines = append(lines, t.Muted.Render(fmt.Sprintf("lines %d–%d of %d", scroll+1, dEnd, len(diffLines))))
 		}
 	}
 
 	lines = append(lines, "")
-	lines = append(lines, t.Muted.Render(styles.Truncate("↑/↓ file • pgup/pgdn diff • c copy diff • r revert • esc close", innerW)))
+	lines = append(lines, t.Muted.Render(styles.Truncate("↑/↓ file • d side-by-side • c copy • r revert • esc close", innerW)))
 
-	box := t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
-	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
+	return t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
 }

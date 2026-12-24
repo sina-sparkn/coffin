@@ -65,20 +65,21 @@ type Palette struct {
 }
 
 // DefaultPalette returns Coffin's semantic Charmtone Pantera palette.
+// Uses a single brand accent (Charple); semantic hues are reserved strictly for state.
 func DefaultPalette() Palette {
 	return Palette{
 		Primary:      tone.Charple,
-		Secondary:    tone.Dolly,
-		Accent:       tone.Bok,
+		Secondary:    tone.Charple,
+		Accent:       tone.Charple,
 		Focus:        tone.Charple,
 		SelectionBg:  tone.Char,
 		BgBase:       tone.Pepper,
 		BgSurface:    tone.BBQ,
 		BgElevated:   tone.Char,
-		FgBase:       tone.Sash,
-		FgSubtle:     tone.Smoke,
-		FgMuted:      tone.Squid,
-		FgMostSubtle: tone.Oyster,
+		FgBase:       tone.Salt,
+		FgSubtle:     tone.Sash,
+		FgMuted:      tone.Smoke,
+		FgMostSubtle: tone.Squid,
 		OnPrimary:    tone.Butter,
 		Success:      tone.Julep,
 		Warning:      tone.Mustard,
@@ -87,7 +88,7 @@ func DefaultPalette() Palette {
 		Info:         tone.Malibu,
 		Border:       tone.Charple,
 		BorderMuted:  tone.Iron,
-		ShellAccent:  tone.Hazy,
+		ShellAccent:  tone.Malibu,
 		DiffAddFg:    tone.Gator,
 		DiffAddBase:  tone.Pickle,
 		DiffDelFg:    tone.Steak,

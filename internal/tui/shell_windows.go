@@ -13,11 +13,11 @@ import (
 
 const (
 	jobObjectExtendedLimitInformation = 9
-	jobObjectLimitKillOnJobClose        = 0x2000
-	createSuspended                     = 0x00000004
-	createUnicodeEnvironment            = 0x00000400
-	handleFlagInherit                   = 0x00000001
-	startfUseStdHandles                 = 0x00000100
+	jobObjectLimitKillOnJobClose      = 0x2000
+	createSuspended                   = 0x00000004
+	createUnicodeEnvironment          = 0x00000400
+	handleFlagInherit                 = 0x00000001
+	startfUseStdHandles               = 0x00000100
 )
 
 var (

@@ -54,14 +54,19 @@ func killShellProcessGroup(cmd *exec.Cmd, exited <-chan struct{}) {
 	}
 	pid := cmd.Process.Pid
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	go func() {
-		timer := time.NewTimer(1 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-exited:
-			return
-		case <-timer.C:
-		}
+	timer := time.NewTimer(1 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-exited:
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
-	}()
+		return
+	case <-timer.C:
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	killWait := time.NewTimer(500 * time.Millisecond)
+	defer killWait.Stop()
+	select {
+	case <-exited:
+	case <-killWait.C:
+	}
 }

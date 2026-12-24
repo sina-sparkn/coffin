@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 	"coffin/internal/acp"
 	"coffin/internal/agents"
 	"coffin/internal/styles"
@@ -127,7 +127,7 @@ func TestChangesPanelSnapshotAndRevert(t *testing.T) {
 	m.openChangesModal()
 
 	view := stripTestANSI(m.View().Content)
-	if !strings.Contains(view, "CHANGES") || !strings.Contains(view, "hello.txt") {
+	if !strings.Contains(strings.ToUpper(view), "CHANGES") || !strings.Contains(view, "hello.txt") {
 		t.Fatalf("unexpected changes modal:\n%s", view)
 	}
 

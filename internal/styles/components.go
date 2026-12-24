@@ -56,6 +56,45 @@ func (t Theme) SectionHeader(title string, width int) string {
 	return head + " " + t.SectionLine.Render(strings.Repeat(SectionRule, width-hw-1))
 }
 
+// DialogTitleBar renders a Crush-style modal title followed by a diagonal
+// slash rule (╱╱╱) filling flush to width, with optional right-aligned info.
+func (t Theme) DialogTitleBar(title string, width int, info ...string) string {
+	if width <= 0 {
+		return ""
+	}
+	var tail string
+	if len(info) > 0 && strings.TrimSpace(info[0]) != "" {
+		tail = " " + t.Muted.Render(info[0])
+	}
+	tailW := lipgloss.Width(tail)
+	avail := max(4, width-tailW)
+	titleStr := Truncate(title, avail)
+	styledTitle := lipgloss.NewStyle().Foreground(t.Primary).Bold(true).Render(titleStr)
+	rem := avail - lipgloss.Width(titleStr) - 1
+	if rem <= 0 {
+		return styledTitle + tail
+	}
+	slashStyle := lipgloss.NewStyle().Foreground(t.Primary)
+	if t.NoColor {
+		slashStyle = lipgloss.NewStyle()
+	}
+	return styledTitle + " " + slashStyle.Render(strings.Repeat(HeaderDiag, rem)) + tail
+}
+
+// PanelHeader renders a unified panel title rule: diagonal slashes (╱╱╱) when
+// focused and a calm horizontal rule (─) when unfocused.
+func (t Theme) PanelHeader(title string, width int, focused bool, info ...string) string {
+	if focused {
+		return t.DialogTitleBar(title, width, info...)
+	}
+	if len(info) > 0 && strings.TrimSpace(info[0]) != "" {
+		tail := " " + t.Muted.Render(info[0])
+		rem := max(4, width-lipgloss.Width(tail))
+		return t.SectionHeader(title, rem) + tail
+	}
+	return t.SectionHeader(title, width)
+}
+
 // Card renders a rounded Gum-style card with optional title, badge, and focus ring.
 func (t Theme) Card(title, badge, body string, width int, focused bool) string {
 	if width < 8 {
@@ -68,7 +107,6 @@ func (t Theme) Card(title, badge, body string, width int, focused bool) string {
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(borderColor).
-		Background(t.BgSurface).
 		Padding(0, SpaceSM).
 		Width(width)
 
@@ -174,6 +212,9 @@ func (t Theme) ProgressBar(used, size, width int) string {
 	case ratio >= 0.65:
 		fillColor = t.Warning
 	}
+	if t.NoColor {
+		return strings.Repeat("#", filled) + strings.Repeat("-", width-filled)
+	}
 	bar := lipgloss.NewStyle().Foreground(fillColor).Render(strings.Repeat("█", filled))
 	rest := lipgloss.NewStyle().Foreground(t.BgElevated).Render(strings.Repeat("░", width-filled))
 	return bar + rest
@@ -200,11 +241,11 @@ type RowSeg struct {
 	Italic bool
 }
 
-// SelectedRow renders a seamless full-width highlighted list row with a crisp
-// left accent bar (▌) and unbroken background across every segment (zero ANSI
-// reset holes). In NO_COLOR mode it falls back to reverse video.
+// SelectedRow renders a Crush-style full-bleed solid Primary highlighted row
+// with crisp OnPrimary contrast across every segment (zero ANSI reset holes).
+// In NO_COLOR mode it falls back to reverse video.
 func (t Theme) SelectedRow(width int, segs ...RowSeg) string {
-	return t.highlightRow(width, t.SelectionBg, t.Secondary, t.FgBase, segs...)
+	return t.highlightRow(width, t.Primary, t.OnPrimary, t.OnPrimary, segs...)
 }
 
 // DangerRow renders a seamless full-width destructive confirmation row.
@@ -212,7 +253,7 @@ func (t Theme) DangerRow(width int, segs ...RowSeg) string {
 	return t.highlightRow(width, t.Destructive, t.OnPrimary, t.OnPrimary, segs...)
 }
 
-func (t Theme) highlightRow(width int, bg, barFG, defaultFG color.Color, segs ...RowSeg) string {
+func (t Theme) highlightRow(width int, bg, _, defaultFG color.Color, segs ...RowSeg) string {
 	if width <= 0 {
 		return ""
 	}
@@ -228,20 +269,18 @@ func (t Theme) highlightRow(width int, bg, barFG, defaultFG color.Color, segs ..
 	}
 
 	var b strings.Builder
-	barStyle := lipgloss.NewStyle().Background(bg).Foreground(barFG).Bold(true)
-	b.WriteString(barStyle.Render(BorderThick + " "))
-	used := lipgloss.Width(BorderThick) + 1
+	padStyle := lipgloss.NewStyle().Background(bg).Foreground(defaultFG)
+	b.WriteString(padStyle.Render(" "))
+	used := 1
 
 	for _, s := range segs {
 		if s.Text == "" || used >= width {
 			continue
 		}
 		txt := Truncate(s.Text, width-used)
-		fg := s.FG
-		if fg == nil {
-			fg = defaultFG
-		}
-		st := lipgloss.NewStyle().Background(bg).Foreground(fg)
+		// Force high-contrast defaultFG on solid Primary/Destructive fills so
+		// dark or low-contrast foreground hints never disappear inside the bar.
+		st := lipgloss.NewStyle().Background(bg).Foreground(defaultFG)
 		if s.Bold {
 			st = st.Bold(true)
 		}
@@ -266,4 +305,73 @@ func FormatCount(n int) string {
 		return fmt.Sprintf("%.1fk", float64(n)/1000)
 	}
 	return fmt.Sprintf("%d", n)
+}
+
+// RenderScrollbar returns exactly height single-cell vertical scrollbar rows
+// for a scrollable list/viewport. Returns nil when content fits without scrolling.
+func (t Theme) RenderScrollbar(total, visible, offset, height int) []string {
+	if height <= 0 || visible <= 0 || total <= visible {
+		return nil
+	}
+	maxOff := total - visible
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > maxOff {
+		offset = maxOff
+	}
+	thumbH := max(1, (height*visible+total/2)/total)
+	if thumbH > height {
+		thumbH = height
+	}
+	thumbStart := 0
+	if height > thumbH && maxOff > 0 {
+		thumbStart = (offset*(height-thumbH) + maxOff/2) / maxOff
+	}
+	thumbSt := lipgloss.NewStyle().Foreground(t.Primary)
+	trackSt := lipgloss.NewStyle().Foreground(t.Palette.BorderMuted)
+	if t.NoColor {
+		thumbSt = lipgloss.NewStyle()
+		trackSt = lipgloss.NewStyle()
+	}
+	thumbChar := "┃"
+	trackChar := "│"
+	if t.NoColor {
+		thumbChar = "#"
+		trackChar = "|"
+	}
+	out := make([]string, height)
+	for i := 0; i < height; i++ {
+		if i >= thumbStart && i < thumbStart+thumbH {
+			out[i] = thumbSt.Render(thumbChar)
+		} else {
+			out[i] = trackSt.Render(trackChar)
+		}
+	}
+	return out
+}
+
+// AttachScrollbar appends a 1-cell vertical scrollbar to each line, padding or
+// trimming each row cleanly to contentW so total width equals contentW+1.
+func AttachScrollbar(lines []string, bar []string, contentW int) []string {
+	if len(bar) == 0 || contentW < 1 {
+		return lines
+	}
+	out := make([]string, len(bar))
+	for i := 0; i < len(bar); i++ {
+		row := ""
+		if i < len(lines) {
+			row = lines[i]
+		}
+		rw := lipgloss.Width(row)
+		if rw > contentW {
+			row = lipgloss.NewStyle().MaxWidth(contentW).Render(row)
+			rw = lipgloss.Width(row)
+		}
+		if rw < contentW {
+			row += strings.Repeat(" ", contentW-rw)
+		}
+		out[i] = row + bar[i]
+	}
+	return out
 }

@@ -23,6 +23,7 @@ const (
 	EventModes
 	EventModel
 	EventModels
+	EventThoughtLevels
 	EventUsage
 	EventPermission
 	EventTerminal
@@ -41,29 +42,31 @@ type FileWriteSnapshot struct {
 
 // Event is pushed from Client to any frontend (TUI or headless runner).
 type Event struct {
-	Kind      EventKind
-	Text      string
-	ToolCall  ToolCall
-	Plan      []PlanEntry
-	Commands  []AvailableCommand
-	ModeID    string
-	Modes     *SessionModeState
-	ModelID   string
-	Models    *SessionModelState
-	ConfigID  string
-	Used      int
-	Size      int
-	Cost      *Cost
-	PermID    string
-	PermOpts  []PermissionOption
-	PermReply chan RequestPermissionOutcome
-	TermID    string
-	TermCmd   string
-	TermOut   string
-	TermExit  *int
-	FileWrite *FileWriteSnapshot
-	Err       error
-	SessionID string
+	Kind          EventKind
+	Text          string
+	ToolCall      ToolCall
+	Plan          []PlanEntry
+	Commands      []AvailableCommand
+	ModeID        string
+	Modes         *SessionModeState
+	ModelID       string
+	Models        *SessionModelState
+	ThoughtLevels *SessionThoughtState
+	ThoughtLevel  string
+	ConfigID      string
+	Used          int
+	Size          int
+	Cost          *Cost
+	PermID        string
+	PermOpts      []PermissionOption
+	PermReply     chan RequestPermissionOutcome
+	TermID        string
+	TermCmd       string
+	TermOut       string
+	TermExit      *int
+	FileWrite     *FileWriteSnapshot
+	Err           error
+	SessionID     string
 }
 
 // ParseSessionUpdate decodes a single ACP session/update payload into an Event.
@@ -150,6 +153,9 @@ func ParseSessionUpdate(raw json.RawMessage) (Event, bool) {
 		}
 		if modes, cfgID := modeStateFromConfigOptions(u.ConfigOptions); modes != nil {
 			return Event{Kind: EventModes, Modes: modes, ModeID: modes.CurrentModeID, ConfigID: cfgID}, true
+		}
+		if ts, cfgID := thoughtStateFromConfigOptions(u.ConfigOptions); ts != nil {
+			return Event{Kind: EventThoughtLevels, ThoughtLevels: ts, ThoughtLevel: ts.CurrentLevelID, ConfigID: cfgID}, true
 		}
 		return Event{}, false
 

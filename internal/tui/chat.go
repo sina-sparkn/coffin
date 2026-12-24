@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"coffin/internal/styles"
 )
@@ -43,7 +44,15 @@ func (m Model) viewChat() string {
 
 	cw := m.chatWidth()
 	ch := m.chatHeight()
-	centerPane := lipgloss.NewStyle().Width(cw).Height(ch).Render(s.vp.View())
+	centerRaw := s.vp.View()
+	if bar := t.RenderScrollbar(s.vp.TotalLineCount(), s.vp.Height(), s.vp.YOffset(), ch); bar != nil && cw > 12 {
+		centerLines := strings.Split(centerRaw, "\n")
+		centerRaw = strings.Join(styles.AttachScrollbar(centerLines, bar, cw-1), "\n")
+	}
+	if popup := m.viewCompletionPopup(cw); popup != "" {
+		centerRaw = overlayBottom(centerRaw, popup, cw, ch)
+	}
+	centerPane := lipgloss.NewStyle().Width(cw).Height(ch).Render(centerRaw)
 	mainPane := centerPane
 	if dw := m.dirWidth(); dw > 0 {
 		mainPane = lipgloss.JoinHorizontal(lipgloss.Top, m.dirs.view(t, s.cwd, dw, ch), " ", mainPane)
@@ -52,7 +61,6 @@ func (m Model) viewChat() string {
 		mainPane = lipgloss.JoinHorizontal(lipgloss.Top, mainPane, " ", m.viewSidebar(s, sw, ch))
 	}
 
-	popup := m.viewCompletionPopup(cw)
 	queueBar := m.viewPromptQueue(s, m.width)
 	searchBar := ""
 	if m.convSearchActive {
@@ -85,13 +93,10 @@ func (m Model) viewChat() string {
 		dot = t.StatusDot("exited")
 	}
 	statusText := s.agent.ShortName
-	if model := s.modelDisplayName(); model != "" {
-		statusText += " · " + model
-	}
 	footerLeft := " " + dot + " " + t.Muted.Render(styles.Truncate(statusText, max(12, m.width/2)))
 	rightMax := max(8, m.width-lipgloss.Width(footerLeft)-2)
 
-	// Visual cleanup: concise 3-hint footer (^k, ^g, and the single context-relevant hint).
+	// Single consolidated list of necessary shortcuts strictly in the bottom footer bar.
 	var footerRight string
 	if m.notice != "" {
 		kind := m.noticeKind
@@ -100,33 +105,42 @@ func (m Model) viewChat() string {
 		}
 		footerRight = t.Toast(kind, m.notice, rightMax)
 	} else {
-		ctxHint := t.KeyHint("tab", "files")
+		hints := []string{}
 		switch {
 		case m.convSearchActive:
-			ctxHint = t.KeyHint("enter", "next")
-		case s.state == stateBusy && strings.TrimSpace(val) != "":
-			ctxHint = t.KeyHint("enter", "queue")
+			hints = append(hints, t.KeyHint("enter", "next"), t.KeyHint("esc", "close"))
 		case s.state == stateBusy || s.state == stateConnecting:
-			ctxHint = t.KeyHint("esc", "stop")
-		case len(s.changeOrder) > 0:
-			ctxHint = t.KeyHint("^y", fmt.Sprintf("changes(%d)", len(s.changeOrder)))
+			hints = append(hints, t.KeyHint("esc", "stop"))
 		}
-		footerRight = strings.Join([]string{
-			ctxHint,
+		if len(s.queue) > 0 {
+			hints = append(hints, t.KeyHint("alt+e/d", "queue"))
+		}
+		hints = append(hints,
+			t.KeyHint("tab", "files"),
 			t.KeyHint("^k", "cmds"),
-			t.KeyHint("^g", "help"),
-		}, t.Muted.Render(" · "))
-		if lipgloss.Width(footerRight) > rightMax {
-			footerRight = t.KeyHint("^k", "cmds") + t.Muted.Render(" · ") + t.KeyHint("^g", "help")
+			t.KeyHint("^r", "sessions"),
+			t.KeyHint("^n", "new"),
+		)
+		if len(m.sessions) > 1 {
+			hints = append(hints, t.KeyHint(fmt.Sprintf("alt+1..%d", min(9, len(m.sessions))), "tabs"))
 		}
+		if len(s.changeOrder) > 0 {
+			hints = append(hints, t.KeyHint("^y", fmt.Sprintf("changes(%d)", len(s.changeOrder))))
+		} else {
+			hints = append(hints, t.KeyHint("^y", "changes"))
+		}
+		hints = append(hints,
+			t.KeyHint("^o", "tools"),
+			t.KeyHint("^g", "help"),
+			t.KeyHint("^c", "quit"),
+		)
+		sep := t.Muted.Render(" · ")
+		footerRight = fitHints(hints, sep, rightMax)
 	}
 	gap := max(1, m.width-lipgloss.Width(footerLeft)-lipgloss.Width(footerRight)-1)
 	footer := footerLeft + strings.Repeat(" ", gap) + footerRight
 
-	parts := []string{header, tabBar, mainPane}
-	if popup != "" {
-		parts = append(parts, popup)
-	}
+	parts := []string{header, "", tabBar, mainPane}
 	if queueBar != "" {
 		parts = append(parts, queueBar)
 	}
@@ -137,9 +151,13 @@ func (m Model) viewChat() string {
 	return strings.Join(parts, "\n")
 }
 
-// viewTabBar renders session tabs with distinct unread (•), busy (·), asking (?),
-// and exited (×) markers, collapsing overflow with ‹ N more ›.
-func (m Model) viewTabBar() string {
+type tabSpan struct {
+	idx    int
+	startX int
+	endX   int // exclusive
+}
+
+func (m Model) tabBarLayout() (string, []tabSpan) {
 	t := m.theme
 	renderOne := func(i int, ss *session) string {
 		marker := ""
@@ -161,9 +179,9 @@ func (m Model) viewTabBar() string {
 	}
 
 	if len(m.sessions) == 0 {
-		return ""
+		return "", nil
 	}
-	// Reserve room for overflow badges if needed.
+
 	availW := max(20, m.width-2)
 	all := make([]string, len(m.sessions))
 	totalW := 0
@@ -174,38 +192,84 @@ func (m Model) viewTabBar() string {
 		}
 		totalW += lipgloss.Width(all[i])
 	}
-	if totalW <= availW {
-		return strings.Join(all, " ")
+
+	start, end := 0, len(all)-1
+	var leftParts []string
+	var spans []tabSpan
+	x := 1 // leading space aligns tabs with composer/panel left edge
+
+	if totalW > availW {
+		start, end = m.activeIdx, m.activeIdx
+		used := lipgloss.Width(all[m.activeIdx])
+		overflowReserve := 12 // enough for "‹ 9 more ›"
+		for {
+			expanded := false
+			if end+1 < len(all) && used+1+lipgloss.Width(all[end+1])+overflowReserve <= availW {
+				end++
+				used += 1 + lipgloss.Width(all[end])
+				expanded = true
+			}
+			if start-1 >= 0 && used+1+lipgloss.Width(all[start-1])+overflowReserve <= availW {
+				start--
+				used += 1 + lipgloss.Width(all[start])
+				expanded = true
+			}
+			if !expanded {
+				break
+			}
+		}
 	}
 
-	start, end := m.activeIdx, m.activeIdx
-	used := lipgloss.Width(all[m.activeIdx])
-	reserve := 12 // enough for "‹ 9 more ›"
-	for {
-		expanded := false
-		if end+1 < len(all) && used+1+lipgloss.Width(all[end+1])+reserve <= availW {
-			end++
-			used += 1 + lipgloss.Width(all[end])
-			expanded = true
-		}
-		if start-1 >= 0 && used+1+lipgloss.Width(all[start-1])+reserve <= availW {
-			start--
-			used += 1 + lipgloss.Width(all[start])
-			expanded = true
-		}
-		if !expanded {
-			break
-		}
-	}
-	var out []string
 	if start > 0 {
-		out = append(out, t.Muted.Render(fmt.Sprintf("‹ %d more", start)))
+		badge := t.Muted.Render(fmt.Sprintf("‹ %d more", start))
+		leftParts = append(leftParts, badge)
+		x += lipgloss.Width(badge) + 1
 	}
-	out = append(out, all[start:end+1]...)
+	for i := start; i <= end; i++ {
+		w := lipgloss.Width(all[i])
+		spans = append(spans, tabSpan{idx: i, startX: x, endX: x + w})
+		leftParts = append(leftParts, all[i])
+		x += w + 1
+	}
 	if rem := len(all) - 1 - end; rem > 0 {
-		out = append(out, t.Muted.Render(fmt.Sprintf("%d more ›", rem)))
+		leftParts = append(leftParts, t.Muted.Render(fmt.Sprintf("%d more ›", rem)))
 	}
-	return strings.Join(out, " ")
+
+	return " " + strings.Join(leftParts, " "), spans
+}
+
+// viewTabBar renders session tabs with distinct unread (•), busy (·), asking (?),
+// and exited (×) markers, collapsing overflow with ‹ N more ›.
+func (m Model) viewTabBar() string {
+	line, _ := m.tabBarLayout()
+	return line
+}
+
+func (m *Model) handleTabClick(x, y int) (tea.Cmd, bool) {
+	if y != 2 || len(m.sessions) == 0 {
+		return nil, false
+	}
+	_, spans := m.tabBarLayout()
+	for _, sp := range spans {
+		if x >= sp.startX && x < sp.endX {
+			if sp.idx == m.activeIdx {
+				return nil, true
+			}
+			m.activeIdx = sp.idx
+			m.clearNotice()
+			if ss := m.activeSession(); ss != nil {
+				ss.unread = false
+				if ss.dirty {
+					m.refreshViewport(ss)
+				}
+				m.updateCompletions()
+				m.resizeViewports()
+				return indexFilesCmd(ss.cwd), true
+			}
+			return nil, true
+		}
+	}
+	return nil, false
 }
 
 func (m Model) viewPromptQueue(s *session, width int) string {
@@ -215,7 +279,7 @@ func (m Model) viewPromptQueue(s *session, width int) string {
 	t := m.theme
 	preview := styles.Truncate(strings.ReplaceAll(s.queue[0], "\n", " "), max(12, width-40))
 	head := t.Badge(styles.BadgeKindInfo, fmt.Sprintf("QUEUED %d", len(s.queue)))
-	row := head + " " + t.Subtle.Render(preview) + " " + t.Muted.Render("alt+e edit · alt+d drop")
+	row := head + " " + t.Subtle.Render(preview)
 	return " " + styles.Truncate(row, max(12, width-2))
 }
 
@@ -233,10 +297,7 @@ func (m Model) viewEmptyConversation(s *session, width int) string {
 			caps = append(caps, "embedded files")
 		}
 	}
-	sub := fmt.Sprintf("Connected to %s in %s", s.agent.Name, prettyDir(s.cwd))
-	if model := s.modelDisplayName(); model != "" {
-		sub += "\nModel: " + model
-	}
+	sub := fmt.Sprintf("Connected to %s", s.agent.Name)
 	if len(caps) > 0 {
 		sub += "\nCapabilities: " + strings.Join(caps, " · ")
 	}
@@ -244,7 +305,6 @@ func (m Model) viewEmptyConversation(s *session, width int) string {
 		t.KeyHint("@file", "attach project files directly in your prompt"),
 		t.KeyHint("/cmd ", "discover built-in or agent slash commands"),
 		t.KeyHint("!cmd ", "run local shell commands in project root"),
-		t.KeyHint("^k   ", "open command palette for quick actions"),
 	}
 	return t.EmptyState(s.agent.Name+" is ready", sub, hints, width)
 }
@@ -270,7 +330,7 @@ func (m Model) viewSidebar(s *session, width, height int) string {
 	inner := max(8, width-4)
 	maxLines := max(2, height-2)
 	var lines []string
-	lines = append(lines, t.SectionHeader("SESSION", inner))
+	lines = append(lines, t.PanelHeader("SESSION", inner, false))
 	lines = append(lines, lipgloss.NewStyle().Foreground(t.FgBase).Bold(true).Render(styles.Truncate(s.agent.Name, inner)))
 	if model := s.modelDisplayName(); model != "" {
 		lines = append(lines, t.Muted.Render("model: ")+lipgloss.NewStyle().Foreground(t.Secondary).Bold(true).Render(styles.Truncate(model, max(4, inner-7))))
@@ -281,6 +341,12 @@ func (m Model) viewSidebar(s *session, width, height int) string {
 	}
 	if s.currentMode != "" {
 		lines = append(lines, t.Muted.Render(styles.Truncate("mode: "+s.currentMode, inner)))
+	}
+	if s.currentThoughtLevel != "" {
+		lines = append(lines, t.Muted.Render(styles.Truncate("thinking: "+s.currentThoughtLevel, inner)))
+	}
+	if s.client != nil && s.client.TierName != "" {
+		lines = append(lines, t.Muted.Render(styles.Truncate("tier: "+s.client.TierName, inner)))
 	}
 	if s.client != nil && s.client.SessionID != "" {
 		lines = append(lines, t.Muted.Render(styles.Truncate("id: "+s.client.SessionID, inner)))
@@ -295,7 +361,7 @@ func (m Model) viewSidebar(s *session, width, height int) string {
 		lines = append(lines, t.Muted.Render(styles.Truncate(fmt.Sprintf("cost: %.4f %s", s.usageCost.Amount, s.usageCost.Currency), inner)))
 	}
 	if len(s.changeOrder) > 0 && len(lines) < maxLines-2 {
-		lines = append(lines, t.Key.Render("^y ")+t.Muted.Render(fmt.Sprintf("%d file(s) changed", len(s.changeOrder))))
+		lines = append(lines, t.Muted.Render(fmt.Sprintf("%d file(s) changed", len(s.changeOrder))))
 	}
 
 	if len(s.plan) > 0 && len(lines) < maxLines-2 {
@@ -338,6 +404,37 @@ func (m Model) viewSidebar(s *session, width, height int) string {
 	return t.SidebarBox.Width(width).Height(height).Render(strings.Join(lines, "\n"))
 }
 
+func overlayBottom(base, popup string, width, height int) string {
+	baseLines := strings.Split(base, "\n")
+	for len(baseLines) < height {
+		baseLines = append(baseLines, "")
+	}
+	if len(baseLines) > height {
+		baseLines = baseLines[:height]
+	}
+	popLines := strings.Split(popup, "\n")
+	if len(popLines) > height {
+		popLines = popLines[len(popLines)-height:]
+	}
+	start := height - len(popLines)
+	for i, pl := range popLines {
+		baseLines[start+i] = lipgloss.NewStyle().Width(width).Render(pl)
+	}
+	return strings.Join(baseLines, "\n")
+}
+
+func highlightMatch(text, query string, normalSt, matchSt lipgloss.Style) string {
+	if query == "" {
+		return normalSt.Render(text)
+	}
+	idx := strings.Index(strings.ToLower(text), strings.ToLower(query))
+	if idx < 0 {
+		return normalSt.Render(text)
+	}
+	end := idx + len(query)
+	return normalSt.Render(text[:idx]) + matchSt.Render(text[idx:end]) + normalSt.Render(text[end:])
+}
+
 func (m Model) viewCompletionPopup(width int) string {
 	t := m.theme
 	if m.atActive && len(m.atMatches) > 0 {
@@ -348,98 +445,136 @@ func (m Model) viewCompletionPopup(width int) string {
 		start := adjustScrollOffset(m.atCursor, m.atOffset, limit, total)
 		end := min(total, start+limit)
 
-		meta := fmt.Sprintf("%d–%d of %d", start+1, end, total)
-		if start > 0 {
-			meta = "↑ " + meta
-		}
-		if end < total {
-			meta += " ↓"
-		}
-		badge := t.Badge(styles.BadgeKindInfo, "FILES")
-		gap := max(1, innerW-lipgloss.Width(badge)-lipgloss.Width(meta))
-		rows := []string{badge + strings.Repeat(" ", gap) + t.Muted.Render(meta)}
+		meta := fmt.Sprintf("%d/%d", m.atCursor+1, total)
+		rows := []string{t.PanelHeader("FILES", innerW, true, meta), ""}
 
+		itemRows := make([]string, 0, end-start)
 		for i := start; i < end; i++ {
 			f := m.atMatches[i]
 			label := styles.Truncate(f, max(8, innerW-3))
 			if i == m.atCursor {
-				rows = append(rows, t.SelectedRow(innerW, styles.RowSeg{Text: label, FG: t.FgBase, Bold: true}))
+				itemRows = append(itemRows, t.SelectedRow(innerW, styles.RowSeg{Text: label, FG: t.FgBase, Bold: true}))
 			} else {
-				rows = append(rows, "  "+t.Subtle.Render(label))
+				itemRows = append(itemRows, "  "+highlightMatch(label, m.atQuery, t.Subtle, t.Key))
 			}
 		}
+		if bar := t.RenderScrollbar(total, limit, start, len(itemRows)); bar != nil && innerW > 8 {
+			itemRows = styles.AttachScrollbar(itemRows, bar, innerW-1)
+		}
+		rows = append(rows, itemRows...)
 		return t.SidebarBox.Width(boxW).Render(strings.Join(rows, "\n"))
 	}
 	if m.slActive && len(m.slMatches) > 0 {
 		total := len(m.slMatches)
-		boxW := min(width, 80)
-		innerW := max(12, boxW-4)
+		boxW := min(width, 84)
+		innerW := max(16, boxW-4)
 		limit := min(completionPopupMaxRows, total)
 		start := adjustScrollOffset(m.slCursor, m.slOffset, limit, total)
 		end := min(total, start+limit)
 
-		meta := fmt.Sprintf("%d–%d of %d · ↑/↓ scroll", start+1, end, total)
-		if innerW < 42 {
-			meta = fmt.Sprintf("%d–%d/%d", start+1, end, total)
-		}
-		if start > 0 {
-			meta = "↑ " + meta
-		}
-		if end < total {
-			meta += " ↓"
-		}
+		meta := fmt.Sprintf("%d/%d", m.slCursor+1, total)
 		headerLabel := "COMMANDS"
 		if s := m.activeSession(); s != nil && s.agent.ShortName != "" && innerW >= 46 {
-			headerLabel = "COMMANDS · " + s.agent.ShortName
+			headerLabel = "Commands · " + s.agent.ShortName
 		}
-		badge := t.Badge(styles.BadgeKindPrimary, headerLabel)
-		gap := max(1, innerW-lipgloss.Width(badge)-lipgloss.Width(meta))
-		rows := []string{badge + strings.Repeat(" ", gap) + t.Muted.Render(meta)}
+		rows := []string{t.PanelHeader(headerLabel, innerW, true, meta), ""}
 
-		// Align command column cleanly across the visible slice.
-		cmdCol := 10
-		for i := start; i < end; i++ {
-			l := len(m.slMatches[i].name) + 1
-			if m.slMatches[i].hint != "" {
-				l += 1 + len(m.slMatches[i].hint)
-			}
-			if l > cmdCol {
-				cmdCol = l
-			}
-		}
-		cmdCol = min(cmdCol, max(10, innerW/2-2))
-
+		// Aligned 4 columns: name, argument hint, description, source.
+		nameCol := 6
+		hintCol := 0
+		srcCol := 7 // len("builtin")
 		for i := start; i < end; i++ {
 			c := m.slMatches[i]
-			cmd := "/" + c.name
-			if c.hint != "" {
-				cmd += " " + c.hint
+			if nl := lipgloss.Width("/" + c.name); nl > nameCol {
+				nameCol = nl
 			}
-			cmd = styles.Truncate(cmd, cmdCol)
-			pad := strings.Repeat(" ", max(0, cmdCol-lipgloss.Width(cmd)))
-			tag := ""
-			if !c.builtin && innerW >= 54 {
-				tag = " agent"
-			}
-			descW := max(4, innerW-cmdCol-len(tag)-4)
-			desc := styles.Truncate(c.desc, descW)
-			if i == m.slCursor {
-				segs := []styles.RowSeg{
-					{Text: cmd + pad, FG: t.Secondary, Bold: true},
-					{Text: "  " + desc, FG: t.FgBase},
-				}
-				if tag != "" {
-					segs = append(segs, styles.RowSeg{Text: tag, FG: t.Info, Italic: true})
-				}
-				rows = append(rows, t.SelectedRow(innerW, segs...))
-			} else {
-				line := "  " + lipgloss.NewStyle().Foreground(t.FgBase).Render(cmd) + pad + "  " + t.Muted.Render(desc)
-				if tag != "" {
-					line += lipgloss.NewStyle().Foreground(t.Info).Italic(true).Render(tag)
-				}
-				rows = append(rows, line)
+			if hl := lipgloss.Width(c.hint); hl > hintCol {
+				hintCol = hl
 			}
 		}
+		showHint := innerW >= 46 && hintCol > 0
+		showSrc := innerW >= 40
+		nameCol = min(nameCol, max(8, innerW/3))
+		hintCol = min(hintCol, max(6, innerW/5))
+		if !showHint {
+			hintCol = 0
+		}
+		if !showSrc {
+			srcCol = 0
+		}
+		descW := innerW - 2 - nameCol - srcCol
+		if showHint {
+			descW -= hintCol + 1
+		}
+		if showSrc {
+			descW -= 1
+		}
+		descW = max(4, descW-2)
+
+		itemRows := make([]string, 0, end-start)
+		rowW := innerW
+		bar := t.RenderScrollbar(total, limit, start, end-start)
+		if bar != nil && innerW > 12 {
+			rowW = innerW - 1
+			descW = max(4, descW-1)
+		}
+		for i := start; i < end; i++ {
+			c := m.slMatches[i]
+			nameStr := styles.Truncate("/"+c.name, nameCol)
+			namePad := strings.Repeat(" ", max(0, nameCol-lipgloss.Width(nameStr)))
+			hintStr := ""
+			hintPad := ""
+			if showHint {
+				hintStr = styles.Truncate(c.hint, hintCol)
+				hintPad = strings.Repeat(" ", max(0, hintCol-lipgloss.Width(hintStr))) + " "
+			}
+			descStr := styles.Truncate(c.desc, descW)
+			descPad := strings.Repeat(" ", max(0, descW-lipgloss.Width(descStr)))
+			srcStr := ""
+			srcFG := t.FgMuted
+			if showSrc {
+				if c.builtin {
+					srcStr = "builtin"
+				} else {
+					srcStr = "agent"
+					srcFG = t.Info
+				}
+				srcStr = fmt.Sprintf("%*s", srcCol, srcStr)
+			}
+
+			if i == m.slCursor {
+				segs := []styles.RowSeg{
+					{Text: nameStr + namePad + " ", FG: t.Primary, Bold: true},
+				}
+				if showHint {
+					segs = append(segs, styles.RowSeg{Text: hintStr + hintPad, FG: t.FgMuted})
+				}
+				segs = append(segs, styles.RowSeg{Text: descStr + descPad, FG: t.FgBase})
+				if showSrc {
+					segs = append(segs, styles.RowSeg{Text: " " + srcStr, FG: srcFG, Italic: !c.builtin})
+				}
+				itemRows = append(itemRows, t.SelectedRow(rowW, segs...))
+			} else {
+				nameRend := highlightMatch(nameStr, m.slQuery, lipgloss.NewStyle().Foreground(t.FgBase), t.Key)
+				line := "  " + nameRend + namePad + " "
+				if showHint {
+					line += t.Muted.Render(hintStr + hintPad)
+				}
+				line += t.Muted.Render(descStr + descPad)
+				if showSrc {
+					st := t.Muted
+					if !c.builtin {
+						st = lipgloss.NewStyle().Foreground(t.Info).Italic(true)
+					}
+					line += " " + st.Render(srcStr)
+				}
+				itemRows = append(itemRows, line)
+			}
+		}
+		if bar != nil && innerW > 12 {
+			itemRows = styles.AttachScrollbar(itemRows, bar, rowW)
+		}
+		rows = append(rows, itemRows...)
 		return t.SidebarBox.Width(boxW).Render(strings.Join(rows, "\n"))
 	}
 	return ""

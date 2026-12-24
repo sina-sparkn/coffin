@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	"coffin/internal/acp"
 	"coffin/internal/agents"
 	"coffin/internal/styles"
 )
@@ -50,9 +49,9 @@ func (m Model) launcherMissingExpanded() bool {
 func (m Model) launcherMainWidth() int {
 	dw := m.dirWidth()
 	if dw > 0 {
-		return max(32, m.width-dw-3)
+		return max(32, min(104, m.width-dw-4))
 	}
-	return max(32, m.width-2)
+	return max(32, min(104, m.width-4))
 }
 
 func launcherColsForWidth(mainW int) int {
@@ -114,7 +113,7 @@ func (m Model) renderAgentCard(a agents.Agent, cardW int, cardH int, selected bo
 	avail := m.agentAvail[a.Identity]
 	innerW := max(8, cardW-4)
 
-	bg := t.BgSurface
+	var bg color.Color = lipgloss.NoColor{}
 	borderColor := t.Palette.BorderMuted
 	nameFG := t.FgBase
 	if !avail && !selected {
@@ -151,8 +150,8 @@ func (m Model) renderAgentCard(a agents.Agent, cardW int, cardH int, selected bo
 		return content
 	}
 
-	// Right-side pill badge ("ready" if installed, otherwise type).
-	pillText := a.Type
+	// Right-side pill badge ("ready" if installed).
+	pillText := ""
 	pillBG := t.BgElevated
 	pillFG := t.FgMuted
 	if avail {
@@ -162,16 +161,13 @@ func (m Model) renderAgentCard(a agents.Agent, cardW int, cardH int, selected bo
 	}
 	pill := ""
 	pillW := 0
-	if innerW >= 22 && pillText != "" {
-		pillStyle := lipgloss.NewStyle().Background(pillBG).Foreground(pillFG).Padding(0, 1)
-		if avail {
-			pillStyle = pillStyle.Bold(true)
-		}
+	if innerW >= 20 && pillText != "" {
+		pillStyle := lipgloss.NewStyle().Background(pillBG).Foreground(pillFG).Bold(true).Padding(0, 1)
 		pill = pillStyle.Render(pillText)
 		pillW = lipgloss.Width(pill)
 	}
 
-	// Left-side status dot + name + optional star.
+	// Left-side status dot + clean name.
 	dotChar := styles.DotMissing
 	dotFG := t.FgMuted
 	if avail {
@@ -179,17 +175,10 @@ func (m Model) renderAgentCard(a agents.Agent, cardW int, cardH int, selected bo
 		dotFG = t.Success
 	}
 	prefix := dotChar + " "
-	star := ""
-	if a.Recommended {
-		star = " ★"
-	}
-	maxNameW := max(4, innerW-lipgloss.Width(prefix)-lipgloss.Width(star)-pillW-1)
+	maxNameW := max(4, innerW-lipgloss.Width(prefix)-pillW-1)
 	nameStr := styles.Truncate(a.Name, maxNameW)
 	left := cell(prefix, dotFG, avail || selected, false) +
 		cell(nameStr, nameFG, true, false)
-	if star != "" && lipgloss.Width(prefix)+lipgloss.Width(nameStr)+lipgloss.Width(star)+pillW+1 <= innerW {
-		left += cell(star, t.Warning, false, false)
-	}
 	leftW := lipgloss.Width(left)
 	row1 := left
 	if pillW > 0 {
@@ -199,23 +188,15 @@ func (m Model) renderAgentCard(a agents.Agent, cardW int, cardH int, selected bo
 		row1 = fillLine(left, leftW)
 	}
 
-	// Row 2: command / identity (italic muted, matching Toad's author line).
-	cmdFG := t.Secondary
-	if !selected && !avail {
-		cmdFG = t.FgMuted
+	// Row 2: concise command line (full description lives cleanly in bottom detailBar).
+	cmdFG := t.FgMuted
+	if selected && avail {
+		cmdFG = t.FgSubtle
 	}
 	cmdStr := styles.Truncate(a.Command, innerW)
-	row2 := fillLine(cell(cmdStr, cmdFG, false, true), lipgloss.Width(cmdStr))
+	row2 := fillLine(cell(cmdStr, cmdFG, false, false), lipgloss.Width(cmdStr))
 
 	cardLines := []string{row1, row2}
-	if cardH >= 5 {
-		descFG := t.FgSubtle
-		if !selected {
-			descFG = t.FgMuted
-		}
-		descStr := styles.Truncate(a.Description, innerW)
-		cardLines = append(cardLines, fillLine(cell(descStr, descFG, false, false), lipgloss.Width(descStr)))
-	}
 
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -232,47 +213,18 @@ func (m Model) renderAgentCard(a agents.Agent, cardW int, cardH int, selected bo
 func (m Model) viewLauncherHero(mainW, bodyH, readyCount int) string {
 	t := m.theme
 	readyBadge := t.Badge(styles.BadgeKindSuccess, fmt.Sprintf("%d/%d ready", readyCount, len(m.catalog)))
-	verBadge := t.Badge(styles.BadgeKindSubtle, "v"+acp.Version)
-	badges := verBadge + " " + readyBadge
-	if m.installedOnly {
-		badges += " " + t.Badge(styles.BadgeKindInfo, "installed only")
-	}
 
-	if bodyH < 18 || mainW < 54 {
-		line := t.RenderLogo(max(12, mainW-24), true) + "  " + readyBadge
-		if m.lastSession != nil && mainW >= 58 {
-			line += "  " + t.Muted.Render("alt+r: "+styles.Truncate(m.lastSession.Title, max(8, mainW-48)))
-		}
-		return t.HeroCard.Width(mainW).Render(line)
+	if bodyH < 20 || mainW < 54 {
+		line := t.RenderLogo(max(12, mainW-20), true) + "  " + readyBadge
+		return " " + line
 	}
 
 	logo := t.RenderLogo(max(33, mainW-24), false)
-	logoW := lipgloss.Width(logo)
-	rightW := max(16, mainW-logoW-9)
-	tagStyle := lipgloss.NewStyle().Foreground(t.Success).Background(t.BgSurface)
-	metaStyle := lipgloss.NewStyle().Foreground(t.FgMuted).Background(t.BgSurface)
-	bgPad := lipgloss.NewStyle().Background(t.BgSurface)
-
-	metaLine := "Universal terminal UI for ACP agents"
+	meta := t.Muted.Render("Universal ACP agent shell") + "  " + readyBadge
 	if m.lastSession != nil {
-		lastLine := "alt+r resume: " + styles.Truncate(m.lastSession.Title, max(8, rightW-15))
-		metaLine = lastLine
+		meta += "\n" + t.Muted.Render("Last: "+styles.Truncate(m.lastSession.Title, max(12, mainW-48)))
 	}
-
-	r1 := tagStyle.Render(styles.Truncate("The universal ACP agent shell", rightW))
-	r2 := badges
-	r3 := metaStyle.Render(styles.Truncate(metaLine, rightW))
-	// Pad each right-column row with surface bg so there are zero ANSI holes inside HeroCard.
-	padBG := func(s string) string {
-		if pad := rightW - lipgloss.Width(s); pad > 0 {
-			return s + bgPad.Render(strings.Repeat(" ", pad))
-		}
-		return s
-	}
-	rightCol := strings.Join([]string{padBG(r1), padBG(r2), padBG(r3)}, "\n")
-	sep := bgPad.Render("   ")
-	inner := lipgloss.JoinHorizontal(lipgloss.Center, logo, sep, rightCol)
-	return t.HeroCard.Width(mainW).Render(inner)
+	return lipgloss.JoinHorizontal(lipgloss.Center, logo, "    ", meta)
 }
 
 func (m Model) viewLauncher() string {
@@ -301,22 +253,53 @@ func (m Model) viewLauncher() string {
 	_, missing, visible, sections := m.launcherGridSections()
 	expandMissing := m.launcherMissingExpanded()
 	cols := launcherColsForWidth(mainW)
-	// Compute per-column card widths so the grid aligns flush with hero/filter edges.
-	baseCardW := max(20, (mainW-(cols-1))/cols)
-	remCardW := mainW - (cols-1) - cols*baseCardW
+
+	// Estimate whether the grid will scroll so cards leave clean room for the scrollbar.
+	// Reserve 1 gap + 1 scrollbar cell when scrolling so right card borders stay intact.
+	topGap := 0
+	if bodyH >= 24 {
+		topGap = 1
+	}
+	cardH := 4
+	detailH := 0
+	if bodyH >= 18 && len(visible) > 0 {
+		detailH = 1
+	}
+	missingH := 0
+	if len(missing) > 0 && !m.installedOnly {
+		missingH = 1
+	}
+	bottomPad := 0
+	if detailH > 0 || missingH > 0 {
+		bottomPad = 1
+	}
+	usedTop := topGap + lipgloss.Height(hero) + 1 + lipgloss.Height(filterBox) + 1
+	availH := max(cardH, bodyH-usedTop-detailH-missingH-bottomPad)
+	estH := 0
+	for sIdx, sec := range sections {
+		if sIdx > 0 {
+			estH++
+		}
+		estH++ // header
+		estH += ((sec.count + cols - 1) / cols) * cardH
+	}
+	gridW := mainW
+	hasScroll := estH > availH && mainW > 28
+	if hasScroll {
+		gridW = mainW - 2
+	}
+
+	// Compute per-column card widths so the grid aligns cleanly inside gridW.
+	baseCardW := max(20, (gridW-(cols-1)*2)/cols)
+	remCardW := gridW - (cols-1)*2 - cols*baseCardW
 	cardWidthAt := func(c int) int {
 		if c < remCardW {
 			return baseCardW + 1
 		}
 		return baseCardW
 	}
-	cardH := 4
-	if bodyH >= 26 {
-		cardH = 5
-	}
 
-	// Build flat visual rows (section headers + card grid rows) and record which
-	// visual row contains the selected cursor so scrolling always reveals it.
+	// Build flat visual rows (spacers + calm section headers + card rows).
 	type gridRow struct {
 		content string
 		height  int
@@ -329,14 +312,11 @@ func (m Model) viewLauncher() string {
 		cursor = max(0, len(visible)-1)
 	}
 
-	for _, sec := range sections {
-		title := lipgloss.NewStyle().Foreground(t.Warning).Bold(true).Underline(true).Render(sec.title)
-		sub := lipgloss.NewStyle().Foreground(t.Secondary).Italic(true).Render(" " + sec.subtitle)
-		count := t.Muted.Render(fmt.Sprintf(" (%d)", sec.count))
-		head := title + sub + count
-		if lipgloss.Width(head) > mainW {
-			head = styles.Truncate(sec.title+" "+sec.subtitle, mainW)
+	for sIdx, sec := range sections {
+		if sIdx > 0 {
+			visualRows = append(visualRows, gridRow{content: "", height: 1})
 		}
+		head := t.SectionHeader(strings.ToUpper(sec.title)+fmt.Sprintf(" (%d)", sec.count), gridW)
 		visualRows = append(visualRows, gridRow{content: head, height: 1})
 
 		for i := 0; i < sec.count; i += cols {
@@ -357,7 +337,7 @@ func (m Model) viewLauncher() string {
 				args := make([]string, 0, len(rowCards)*2-1)
 				for k, rc := range rowCards {
 					if k > 0 {
-						args = append(args, " ")
+						args = append(args, "  ")
 					}
 					args = append(args, rc)
 				}
@@ -370,32 +350,25 @@ func (m Model) viewLauncher() string {
 		}
 	}
 
-	// Compact bottom status/install hint for the highlighted agent.
+	// Single calm detail line for the highlighted agent (no repetition inside cards).
 	detailBar := ""
-	detailH := 0
-	if bodyH >= 20 && len(visible) > 0 && cursor < len(visible) {
+	if detailH > 0 && cursor < len(visible) {
 		sel := visible[cursor]
 		if !m.agentAvail[sel.Identity] && sel.InstallHint != "" {
 			detailBar = " " + t.Key.Render("install:") + " " + t.Muted.Render(styles.Truncate(sel.InstallHint, max(12, mainW-12)))
 		} else {
 			detailBar = " " + t.Muted.Render(styles.Truncate(sel.Description, max(12, mainW-4)))
 		}
-		detailH = 1
 	}
 
 	missingLine := ""
-	missingH := 0
-	if len(missing) > 0 && !m.installedOnly {
+	if missingH > 0 {
 		toggle := "▸"
 		if expandMissing {
 			toggle = "▾"
 		}
-		missingLine = " " + t.Muted.Render(fmt.Sprintf("%s Not installed (%d) · ^f toggle", toggle, len(missing)))
-		missingH = 1
+		missingLine = " " + t.Muted.Render(fmt.Sprintf("%s Not installed (%d)", toggle, len(missing)))
 	}
-
-	usedTop := lipgloss.Height(hero) + lipgloss.Height(filterBox)
-	availH := max(cardH, bodyH-usedTop-detailH-missingH)
 
 	// Window visual rows to include selectedRow while maximizing visible cards.
 	startRow := 0
@@ -403,7 +376,6 @@ func (m Model) viewLauncher() string {
 	if len(visualRows) > 0 {
 		startRow = selectedRow
 		used := visualRows[selectedRow].height
-		// Prefer showing the section header directly above a selected first row.
 		if startRow > 0 && visualRows[startRow-1].height == 1 && used+1 <= availH {
 			startRow--
 			used++
@@ -427,29 +399,31 @@ func (m Model) viewLauncher() string {
 		}
 	}
 
-	if missingLine != "" && len(visualRows) > 0 && (startRow > 0 || endRow < len(visualRows)) {
-		var arrows []string
-		if startRow > 0 {
-			arrows = append(arrows, "↑ above")
-		}
-		if endRow < len(visualRows) {
-			arrows = append(arrows, "↓ more")
-		}
-		missingLine += t.Muted.Render(" · " + strings.Join(arrows, " "))
-	}
-
 	var parts []string
-	parts = append(parts, hero, filterBox)
+	if topGap > 0 {
+		parts = append(parts, "")
+	}
+	parts = append(parts, hero, "", filterBox, "")
 	if len(visible) == 0 {
 		msg := "none · type :command to launch custom ACP agent"
 		if m.installedOnly {
-			msg = "no installed agents match · press ctrl+f to show all"
+			msg = "no installed agents match"
 		}
 		parts = append(parts, t.Muted.Render("  "+msg))
 	} else {
+		var gridLines []string
 		for i := startRow; i < endRow; i++ {
-			parts = append(parts, visualRows[i].content)
+			gridLines = append(gridLines, strings.Split(visualRows[i].content, "\n")...)
 		}
+		if startRow > 0 || endRow < len(visualRows) {
+			if bar := t.RenderScrollbar(len(visualRows), endRow-startRow, startRow, len(gridLines)); bar != nil && mainW > 24 {
+				gridLines = styles.AttachScrollbar(gridLines, bar, mainW-1)
+			}
+		}
+		parts = append(parts, strings.Join(gridLines, "\n"))
+	}
+	if bottomPad > 0 {
+		parts = append(parts, "")
 	}
 	if missingLine != "" {
 		parts = append(parts, missingLine)
@@ -460,7 +434,9 @@ func (m Model) viewLauncher() string {
 
 	mainPane := lipgloss.NewStyle().Width(mainW).Height(bodyH).Render(strings.Join(parts, "\n"))
 	if dw > 0 {
-		mainPane = lipgloss.JoinHorizontal(lipgloss.Top, m.dirs.view(t, m.cwd, dw, bodyH), " ", mainPane)
+		mainPane = lipgloss.JoinHorizontal(lipgloss.Top, m.dirs.view(t, m.cwd, dw, bodyH), "  ", mainPane)
+	} else {
+		mainPane = lipgloss.PlaceHorizontal(m.width, lipgloss.Center, mainPane)
 	}
 
 	footer := m.shortcutBar()

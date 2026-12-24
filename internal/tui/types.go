@@ -39,6 +39,8 @@ const (
 	overlayPicker
 	overlayHelp
 	overlayDoctor
+	overlaySettings
+	overlayQuit
 )
 
 type pickerKind int
@@ -47,14 +49,25 @@ const (
 	pickerNone pickerKind = iota
 	pickerModel
 	pickerMode
+	pickerThinking
 	pickerRename
+	pickerResume
+	pickerUnknownCmd
 )
 
 type pickerOption struct {
-	id      string
-	name    string
-	desc    string
-	current bool
+	id            string
+	name          string
+	desc          string
+	current       bool
+	sessionID     string
+	sessionPK     int64
+	cwd           string
+	agentName     string
+	agentIdentity string
+	agentCmd      string
+	localOnly     bool
+	canRestore    bool
 }
 
 type sessState int
@@ -68,41 +81,43 @@ const (
 )
 
 type session struct {
-	id           int
-	agent        agents.Agent
-	client       *acp.Client
-	sessionPK    int64
-	title        string
-	autoTitled   bool
-	cwd          string
-	state        sessState
-	blocks       []*block
-	nextBlockID  uint64
-	toolIndex    map[string]uint64
-	plan         []acp.PlanEntry
-	commands     []acp.AvailableCommand
-	modes        *acp.SessionModeState
-	currentMode  string
-	models       *acp.SessionModelState
-	currentModel string
-	usageUsed    int
-	usageSize    int
-	usageCost    *acp.Cost
-	terminals    map[string]string
-	changes      map[string]*fileChange
-	changeOrder  []string
-	queue        []string
-	unread       bool
-	streaming    bool
-	thinking     bool
-	busySince    time.Time
-	turnCancel   context.CancelFunc
-	shellCancel  context.CancelFunc
-	shellRunID   int
-	followBottom bool
-	vp           viewport.Model
-	renderedBody string
-	dirty        bool
+	id                  int
+	agent               agents.Agent
+	client              *acp.Client
+	sessionPK           int64
+	title               string
+	autoTitled          bool
+	cwd                 string
+	state               sessState
+	blocks              []*block
+	nextBlockID         uint64
+	toolIndex           map[string]uint64
+	plan                []acp.PlanEntry
+	commands            []acp.AvailableCommand
+	modes               *acp.SessionModeState
+	currentMode         string
+	models              *acp.SessionModelState
+	currentModel        string
+	thoughtLevels       *acp.SessionThoughtState
+	currentThoughtLevel string
+	usageUsed           int
+	usageSize           int
+	usageCost           *acp.Cost
+	terminals           map[string]string
+	changes             map[string]*fileChange
+	changeOrder         []string
+	queue               []string
+	unread              bool
+	streaming           bool
+	thinking            bool
+	busySince           time.Time
+	turnCancel          context.CancelFunc
+	shellCancel         context.CancelFunc
+	shellRunID          int
+	followBottom        bool
+	vp                  viewport.Model
+	renderedBody        string
+	dirty               bool
 }
 
 // Messages emitted by background goroutines.
@@ -123,6 +138,16 @@ type modeSetMsg struct {
 type modelSetMsg struct {
 	sessionID int
 	modelID   string
+	err       error
+}
+type thoughtSetMsg struct {
+	sessionID int
+	levelID   string
+	err       error
+}
+type forkDoneMsg struct {
+	sessionID int
+	forkedID  string
 	err       error
 }
 type shellDoneMsg struct {
@@ -149,34 +174,17 @@ type startAgentMsg struct {
 	title     string
 	cwd       string
 }
+type resumeListMsg struct {
+	sessionID int
+	sessions  []acp.SessionInfo
+	err       error
+}
 
 type slashItem struct {
 	name    string
 	desc    string
 	hint    string
 	builtin bool
-}
-
-var builtinCommands = []slashItem{
-	{name: "help", desc: "Show keybindings and commands", builtin: true},
-	{name: "palette", desc: "Open command palette", builtin: true},
-	{name: "new", desc: "Open Agent Store to start another session", builtin: true},
-	{name: "sessions", desc: "Browse, search, rename, or delete saved sessions", builtin: true},
-	{name: "search", desc: "Search across saved local transcripts", hint: "[query]", builtin: true},
-	{name: "changes", desc: "Inspect, copy, or revert ACP file changes", builtin: true},
-	{name: "find", desc: "Search within active conversation", builtin: true},
-	{name: "queue", desc: "Manage queued prompts", hint: "[clear]", builtin: true},
-	{name: "rename", desc: "Rename current session", hint: "[title]", builtin: true},
-	{name: "mode", desc: "Switch or list agent modes", hint: "[id]", builtin: true},
-	{name: "model", desc: "Switch or list agent models", hint: "[id]", builtin: true},
-	{name: "tools", desc: "Toggle expanded tool cards", builtin: true},
-	{name: "thoughts", desc: "Toggle agent reasoning blocks", builtin: true},
-	{name: "copy", desc: "Copy last assistant reply to clipboard", builtin: true},
-	{name: "export", desc: "Export conversation to Markdown file", hint: "[path]", builtin: true},
-	{name: "doctor", desc: "Show diagnostics & environment status", builtin: true},
-	{name: "clear", desc: "Clear local conversation view", builtin: true},
-	{name: "close", desc: "Close current session tab", builtin: true},
-	{name: "quit", desc: "Exit coffin", builtin: true},
 }
 
 type paletteAction struct {
@@ -236,10 +244,12 @@ type Model struct {
 	input     textarea.Model
 	files     []string
 	atActive  bool
+	atQuery   string
 	atMatches []string
 	atCursor  int
 	atOffset  int
 	slActive  bool
+	slQuery   string
 	slMatches []slashItem
 	slCursor  int
 	slOffset  int
@@ -262,17 +272,34 @@ type Model struct {
 	paletteMatches []paletteAction
 	paletteCursor  int
 
-	// Interactive picker overlay (/model, /mode)
-	pickerKind    pickerKind
-	pickerFilter  textinput.Model
-	pickerAll     []pickerOption
-	pickerMatches []pickerOption
-	pickerCursor  int
+	// Interactive picker overlay (/model, /mode, /resume, unknown /cmd)
+	pickerKind     pickerKind
+	pickerSubtitle string
+	pickerLoading  bool
+	pickerErr      string
+	pickerFilter   textinput.Model
+	pickerAll      []pickerOption
+	pickerMatches  []pickerOption
+	pickerCursor   int
+	unknownCmdText string
 
 	// Changes panel overlay
-	changesCursor  int
-	changesScroll  int
-	changesConfirm string
+	changesCursor     int
+	changesScroll     int
+	changesConfirm    string
+	changesSideBySide bool
+
+	// Settings overlay
+	settingsCursor int
+
+	// Help overlay
+	helpTab    helpTab
+	helpScroll int
+
+	// Quit confirmation & exit banner
+	quitCursor  int
+	quitting    bool
+	farewellMsg string
 
 	// In-conversation search
 	convSearchActive  bool

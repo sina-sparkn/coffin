@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 	"coffin/internal/acp"
 	"coffin/internal/styles"
 )
@@ -241,7 +241,7 @@ func TestUniversalBlockIdentityInvariant(t *testing.T) {
 
 	// Emit every ACP event kind that creates blocks.
 	events := []struct {
-		ev  acp.Event
+		ev acp.Event
 	}{
 		{acp.Event{Kind: acp.EventUserChunk, Text: "u"}},
 		{acp.Event{Kind: acp.EventThoughtChunk, Text: "t"}},

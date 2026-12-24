@@ -50,9 +50,46 @@ type PromptCapabilities struct {
 	Image           bool `json:"image,omitempty"`
 }
 
+type SessionCapabilities struct {
+	List                  *json.RawMessage `json:"list,omitempty"`
+	Resume                *json.RawMessage `json:"resume,omitempty"`
+	Load                  *json.RawMessage `json:"load,omitempty"`
+	Close                 *json.RawMessage `json:"close,omitempty"`
+	Fork                  *json.RawMessage `json:"fork,omitempty"`
+	AdditionalDirectories *json.RawMessage `json:"additionalDirectories,omitempty"`
+}
+
 type AgentCapabilities struct {
-	LoadSession        bool               `json:"loadSession,omitempty"`
-	PromptCapabilities PromptCapabilities `json:"promptCapabilities,omitempty"`
+	LoadSession              bool                `json:"loadSession,omitempty"`
+	LoadSessionSnake         bool                `json:"load_session,omitempty"`
+	SessionCapabilities      SessionCapabilities `json:"sessionCapabilities,omitempty"`
+	SessionCapabilitiesSnake SessionCapabilities `json:"session_capabilities,omitempty"`
+	PromptCapabilities       PromptCapabilities  `json:"promptCapabilities,omitempty"`
+}
+
+// CanLoadSession reports whether the agent supports session/load.
+func (c AgentCapabilities) CanLoadSession() bool {
+	return c.LoadSession || c.LoadSessionSnake || c.SessionCapabilities.Load != nil || c.SessionCapabilitiesSnake.Load != nil
+}
+
+// CanListSessions reports whether the agent supports session/list.
+func (c AgentCapabilities) CanListSessions() bool {
+	return c.SessionCapabilities.List != nil || c.SessionCapabilitiesSnake.List != nil
+}
+
+// CanResumeSession reports whether the agent supports session/resume.
+func (c AgentCapabilities) CanResumeSession() bool {
+	return c.SessionCapabilities.Resume != nil || c.SessionCapabilitiesSnake.Resume != nil
+}
+
+// CanCloseSession reports whether the agent supports session/close.
+func (c AgentCapabilities) CanCloseSession() bool {
+	return c.SessionCapabilities.Close != nil || c.SessionCapabilitiesSnake.Close != nil
+}
+
+// CanForkSession reports whether the agent supports session/fork.
+func (c AgentCapabilities) CanForkSession() bool {
+	return c.SessionCapabilities.Fork != nil || c.SessionCapabilitiesSnake.Fork != nil
 }
 
 type AuthMethod struct {
@@ -70,6 +107,7 @@ type InitializeParams struct {
 type InitializeResponse struct {
 	ProtocolVersion   int               `json:"protocolVersion"`
 	AgentCapabilities AgentCapabilities `json:"agentCapabilities,omitempty"`
+	AgentInfo         *Implementation   `json:"agentInfo,omitempty"`
 	AuthMethods       []AuthMethod      `json:"authMethods,omitempty"`
 }
 
@@ -231,6 +269,45 @@ func modeStateFromConfigOptions(opts []ConfigOption) (*SessionModeState, string)
 	return nil, ""
 }
 
+// SessionThoughtState tracks thinking/effort level options advertised via configOptions.
+type SessionThoughtState struct {
+	AvailableLevels []ConfigOptionValue
+	CurrentLevelID  string
+}
+
+// thoughtStateFromConfigOptions extracts a SessionThoughtState from ACP v1
+// configOptions (e.g. Antigravity's "thought_level" selector).
+func thoughtStateFromConfigOptions(opts []ConfigOption) (*SessionThoughtState, string) {
+	for _, opt := range opts {
+		if opt.Category == "thought_level" || opt.ID == "thought_level" {
+			st := &SessionThoughtState{
+				CurrentLevelID:  opt.CurrentString(),
+				AvailableLevels: opt.ParsedOptions(),
+			}
+			return st, opt.ID
+		}
+	}
+	return nil, ""
+}
+
+// extractAntigravityTier reads _meta.antigravity.tier.name when present.
+func extractAntigravityTier(meta json.RawMessage) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	var m struct {
+		Antigravity struct {
+			Tier struct {
+				Name string `json:"name"`
+			} `json:"tier"`
+		} `json:"antigravity"`
+	}
+	if json.Unmarshal(meta, &m) == nil {
+		return m.Antigravity.Tier.Name
+	}
+	return ""
+}
+
 // SetConfigOptionResponse represents the optional payload returned by
 // session/set_config_option.
 type SetConfigOptionResponse struct {
@@ -243,10 +320,12 @@ type NewSessionParams struct {
 }
 
 type NewSessionResponse struct {
-	SessionID     string             `json:"sessionId"`
-	Modes         *SessionModeState  `json:"modes,omitempty"`
-	Models        *SessionModelState `json:"models,omitempty"`
-	ConfigOptions []ConfigOption     `json:"configOptions,omitempty"`
+	SessionID         string             `json:"sessionId"`
+	Modes             *SessionModeState  `json:"modes,omitempty"`
+	Models            *SessionModelState `json:"models,omitempty"`
+	ConfigOptions     []ConfigOption     `json:"configOptions,omitempty"`
+	AvailableCommands []AvailableCommand `json:"availableCommands,omitempty"`
+	Meta              json.RawMessage    `json:"_meta,omitempty"`
 }
 
 type LoadSessionParams struct {
@@ -256,9 +335,52 @@ type LoadSessionParams struct {
 }
 
 type LoadSessionResponse struct {
-	Modes         *SessionModeState  `json:"modes,omitempty"`
-	Models        *SessionModelState `json:"models,omitempty"`
-	ConfigOptions []ConfigOption     `json:"configOptions,omitempty"`
+	Modes             *SessionModeState  `json:"modes,omitempty"`
+	Models            *SessionModelState `json:"models,omitempty"`
+	ConfigOptions     []ConfigOption     `json:"configOptions,omitempty"`
+	AvailableCommands []AvailableCommand `json:"availableCommands,omitempty"`
+	Meta              json.RawMessage    `json:"_meta,omitempty"`
+}
+
+type ResumeSessionParams struct {
+	CWD        string      `json:"cwd"`
+	MCPServers []McpServer `json:"mcpServers"`
+	SessionID  string      `json:"sessionId"`
+}
+
+type ResumeSessionResponse struct {
+	SessionID         string             `json:"sessionId,omitempty"`
+	Modes             *SessionModeState  `json:"modes,omitempty"`
+	Models            *SessionModelState `json:"models,omitempty"`
+	ConfigOptions     []ConfigOption     `json:"configOptions,omitempty"`
+	AvailableCommands []AvailableCommand `json:"availableCommands,omitempty"`
+	Meta              json.RawMessage    `json:"_meta,omitempty"`
+}
+
+type ForkSessionParams struct {
+	SessionID string `json:"sessionId"`
+	CWD       string `json:"cwd,omitempty"`
+}
+
+type ForkSessionResponse struct {
+	SessionID string `json:"sessionId"`
+}
+
+type SessionInfo struct {
+	SessionID string `json:"sessionId"`
+	CWD       string `json:"cwd,omitempty"`
+	Title     string `json:"title,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+type ListSessionsParams struct {
+	CWD    string `json:"cwd,omitempty"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+type ListSessionsResponse struct {
+	Sessions   []SessionInfo `json:"sessions"`
+	NextCursor string        `json:"nextCursor,omitempty"`
 }
 
 type ContentBlock struct {

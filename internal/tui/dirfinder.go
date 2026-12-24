@@ -30,11 +30,11 @@ type dirFinder struct {
 
 func newDirFinder(t styles.Theme, cwd string) dirFinder {
 	fi := textinput.New()
-	fi.Placeholder = "filter files & dirs…"
+	fi.Placeholder = "filter…"
 	fi.Prompt = "/ "
 	fi.SetStyles(t.TextInputStyles())
 	df := dirFinder{
-		open:   true,
+		open:   false,
 		browse: cwd,
 		filter: fi,
 	}
@@ -130,10 +130,8 @@ func (d *dirFinder) goUp() bool {
 func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) string {
 	inner := max(8, width-4)
 	borderColor := t.Palette.BorderMuted
-	title := t.BadgeSubtle.Render("FILES")
 	if d.focused {
 		borderColor = t.Primary
-		title = t.BadgePrimary.Render("FILES")
 	}
 	boxStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -144,10 +142,10 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 	d.filter.SetWidth(max(6, inner-2))
 
 	var lines []string
-	lines = append(lines, title)
+	lines = append(lines, t.PanelHeader("FILES", inner, d.focused))
 	lines = append(lines, dirChip)
 	lines = append(lines, d.filter.View())
-	lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, inner)))
+	lines = append(lines, "")
 
 	maxRows := max(1, height-6)
 	start := 0
@@ -155,6 +153,7 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 		start = d.cursor - maxRows + 1
 	}
 	end := min(len(d.filtered), start+maxRows)
+	rowLines := make([]string, 0, end-start)
 	for i := start; i < end; i++ {
 		e := d.filtered[i]
 		icon, iconStyle := entryIcon(t, e)
@@ -162,9 +161,9 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 		if e.isDir && e.name != ".." && filepath.Join(d.browse, e.name) == activeCWD {
 			mark = " ✓"
 		}
-		nameText := styles.Truncate(e.name+mark, max(4, inner-4))
+		nameText := styles.Truncate(e.name+mark, max(4, inner-5))
 		if d.focused && i == d.cursor {
-			lines = append(lines, t.SelectedRow(inner,
+			rowLines = append(rowLines, t.SelectedRow(max(4, inner-1),
 				styles.RowSeg{Text: icon + " ", FG: iconStyle.GetForeground()},
 				styles.RowSeg{Text: nameText, FG: t.FgBase, Bold: true},
 			))
@@ -175,9 +174,13 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 			} else if e.isDir {
 				st = lipgloss.NewStyle().Foreground(t.FgBase)
 			}
-			lines = append(lines, "  "+iconStyle.Render(icon)+" "+st.Render(nameText))
+			rowLines = append(rowLines, "  "+iconStyle.Render(icon)+" "+st.Render(nameText))
 		}
 	}
+	if bar := t.RenderScrollbar(len(d.filtered), maxRows, start, len(rowLines)); bar != nil && inner > 6 {
+		rowLines = styles.AttachScrollbar(rowLines, bar, inner-1)
+	}
+	lines = append(lines, rowLines...)
 	if len(d.filtered) == 0 {
 		lines = append(lines, t.Muted.Render("  empty"))
 	}

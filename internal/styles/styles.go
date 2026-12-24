@@ -11,7 +11,6 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"charm.land/tone"
 	"github.com/aymanbagabas/go-udiff"
 )
 
@@ -73,14 +72,14 @@ type Theme struct {
 	HeroCard       lipgloss.Style
 	FilterBox      lipgloss.Style
 	FilterBoxFocus lipgloss.Style
-	ComposerBox  lipgloss.Style
-	ComposerShl  lipgloss.Style
-	ComposerBlur lipgloss.Style
-	DirChip      lipgloss.Style
-	RowSelected  lipgloss.Style
-	CardSelected lipgloss.Style
-	CardNormal   lipgloss.Style
-	KeyChip      lipgloss.Style
+	ComposerBox    lipgloss.Style
+	ComposerShl    lipgloss.Style
+	ComposerBlur   lipgloss.Style
+	DirChip        lipgloss.Style
+	RowSelected    lipgloss.Style
+	CardSelected   lipgloss.Style
+	CardNormal     lipgloss.Style
+	KeyChip        lipgloss.Style
 
 	SidebarBox   lipgloss.Style
 	SectionTitle lipgloss.Style
@@ -173,7 +172,6 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 		UserBlock: lipgloss.NewStyle().
 			Border(lipgloss.Border{Left: BorderThick}, false, false, false, true).
 			BorderForeground(p.Primary).
-			Background(p.BgSurface).
 			Padding(0, 1).
 			Foreground(p.FgBase),
 		AgentLabel: lipgloss.NewStyle().
@@ -188,7 +186,6 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 		ShellBlock: lipgloss.NewStyle().
 			Border(lipgloss.Border{Left: BorderThick}, false, false, false, true).
 			BorderForeground(p.ShellAccent).
-			Background(p.BgSurface).
 			Padding(0, 1).
 			Foreground(p.FgBase),
 		ToolCard: lipgloss.NewStyle().
@@ -207,22 +204,21 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 		ToolTitle:   lipgloss.NewStyle().Foreground(p.Info).Bold(true),
 		ToolParam:   lipgloss.NewStyle().Foreground(p.FgMuted),
 		ToolBody:    lipgloss.NewStyle().PaddingLeft(1).Foreground(p.FgSubtle),
-		IconPending: lipgloss.NewStyle().Foreground(tone.Guac),
+		IconPending: lipgloss.NewStyle().Foreground(p.Info),
 		IconSuccess: lipgloss.NewStyle().Foreground(p.Success),
 		IconError:   lipgloss.NewStyle().Foreground(p.Error),
 		PlanDone:    lipgloss.NewStyle().Foreground(p.Success),
-		PlanActive:  lipgloss.NewStyle().Foreground(tone.Guac).Bold(true),
+		PlanActive:  lipgloss.NewStyle().Foreground(p.Info).Bold(true),
 		PlanPending: lipgloss.NewStyle().Foreground(p.FgMuted),
 
-		PromptNormalIcon: lipgloss.NewStyle().Foreground(p.Success).Bold(true).SetString(" > "),
-		PromptNormalDots: lipgloss.NewStyle().Foreground(tone.Guac).SetString(" · "),
-		PromptShellIcon:  lipgloss.NewStyle().Foreground(tone.Salt).Background(p.ShellAccent).Bold(true).SetString(" ! "),
+		PromptNormalIcon: lipgloss.NewStyle().Foreground(p.Primary).Bold(true).SetString(" > "),
+		PromptNormalDots: lipgloss.NewStyle().Foreground(p.Primary).SetString(" · "),
+		PromptShellIcon:  lipgloss.NewStyle().Foreground(p.OnPrimary).Background(p.ShellAccent).Bold(true).SetString(" ! "),
 		PromptShellDots:  lipgloss.NewStyle().Foreground(p.ShellAccent).SetString(" · "),
 
 		HeroCard: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(p.Primary).
-			Background(p.BgSurface).
 			Padding(0, 2),
 		FilterBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
@@ -260,7 +256,6 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 		CardNormal: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(p.BorderMuted).
-			Background(p.BgSurface).
 			Padding(0, 1),
 		KeyChip: lipgloss.NewStyle().
 			Background(p.BgElevated).
@@ -278,7 +273,6 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 		DialogBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(p.Primary).
-			Background(p.BgSurface).
 			Padding(1, 2),
 		DialogTitle:  lipgloss.NewStyle().Foreground(p.Secondary).Bold(true),
 		BadgePrimary: lipgloss.NewStyle().Background(p.Primary).Foreground(p.OnPrimary).Bold(true).Padding(0, 1),
@@ -415,9 +409,27 @@ func (t Theme) CoffinAnimFrame(frame int, elapsed string) string {
 		runes         = "0123456789abcdefABCDEF~!@#$£€%^&*()+=_"
 	)
 	alphabet := []rune(runes)
-	ramp := lipgloss.Blend1D(size*3, t.Primary, t.Secondary, t.Primary, t.Secondary)
 	var b strings.Builder
 	b.WriteString("  ")
+	if t.NoColor {
+		for i := 0; i < size; i++ {
+			birth := (i*7 + 3) % maxBirthSteps
+			if frame < birth {
+				b.WriteString(".")
+				continue
+			}
+			idx := ((frame*11 + i*17) ^ (frame >> 1)) % len(alphabet)
+			if idx < 0 {
+				idx += len(alphabet)
+			}
+			b.WriteRune(alphabet[idx])
+		}
+		if elapsed != "" {
+			b.WriteString(" " + elapsed)
+		}
+		return b.String()
+	}
+	ramp := lipgloss.Blend1D(size*3, t.Primary, t.Secondary, t.Primary, t.Secondary)
 	for i := 0; i < size; i++ {
 		colorIdx := (i + frame) % len(ramp)
 		st := lipgloss.NewStyle().Foreground(ramp[colorIdx])
@@ -462,6 +474,63 @@ func (t Theme) RenderHeader(width int, rightMeta string) string {
 	used := brandW + lipgloss.Width(meta) + 1
 	diagCount := max(minDiags, width-used)
 	return brand + t.HeaderDiag.Render(strings.Repeat(HeaderDiag, diagCount)) + " " + meta
+}
+
+// RenderSideBySideDiff renders oldText and newText in two aligned columns when
+// maxWidth is wide enough, falling back to unified diff otherwise.
+func (t Theme) RenderSideBySideDiff(path, oldText, newText string, maxWidth int) string {
+	if maxWidth < 80 {
+		return t.RenderDiff(path, oldText, newText, maxWidth)
+	}
+	oldLines := strings.Split(strings.TrimSuffix(oldText, "\n"), "\n")
+	newLines := strings.Split(strings.TrimSuffix(newText, "\n"), "\n")
+	if oldText == "" {
+		oldLines = nil
+	}
+	if newText == "" {
+		newLines = nil
+	}
+	colW := (maxWidth - 3) / 2
+	addStyle := lipgloss.NewStyle().Foreground(t.DiffAddFg).Background(t.DiffAddBg)
+	delStyle := lipgloss.NewStyle().Foreground(t.DiffDelFg).Background(t.DiffDelBg)
+	sep := t.Muted.Render(" │ ")
+
+	header := t.Subtle.Bold(true).Width(colW).Render(Truncate("before: "+path, colW)) +
+		sep +
+		t.Subtle.Bold(true).Width(colW).Render(Truncate("after: "+path, colW))
+	out := []string{header}
+	n := max(len(oldLines), len(newLines))
+	for i := 0; i < n; i++ {
+		lText, rText := "", ""
+		hasL, hasR := i < len(oldLines), i < len(newLines)
+		if hasL {
+			lText = oldLines[i]
+		}
+		if hasR {
+			rText = newLines[i]
+		}
+		same := hasL && hasR && lText == rText
+		lDisp := Truncate(lText, colW)
+		rDisp := Truncate(rText, colW)
+		var lCell, rCell string
+		if same {
+			lCell = t.Subtle.Width(colW).Render(lDisp)
+			rCell = t.Subtle.Width(colW).Render(rDisp)
+		} else {
+			if hasL {
+				lCell = delStyle.Width(colW).Render(lDisp)
+			} else {
+				lCell = strings.Repeat(" ", colW)
+			}
+			if hasR {
+				rCell = addStyle.Width(colW).Render(rDisp)
+			} else {
+				rCell = strings.Repeat(" ", colW)
+			}
+		}
+		out = append(out, lCell+sep+rCell)
+	}
+	return strings.Join(out, "\n")
 }
 
 // RenderDiff formats oldText→newText as a Charmtone-tinted unified diff.

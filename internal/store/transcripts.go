@@ -99,6 +99,39 @@ func (d *DB) LoadMessages(sessionID int64, limit int) ([]Message, error) {
 	return out, rows.Err()
 }
 
+// DeleteMessages deletes all saved transcript messages for a single session.
+func (d *DB) DeleteMessages(sessionID int64) error {
+	if d == nil || d.conn == nil || sessionID == 0 {
+		return nil
+	}
+	_, err := d.conn.Exec(`DELETE FROM messages WHERE session_id = ?`, sessionID)
+	return err
+}
+
+// DeleteAllMessages deletes all saved transcript messages across all sessions.
+func (d *DB) DeleteAllMessages() error {
+	if d == nil || d.conn == nil {
+		return nil
+	}
+	_, err := d.conn.Exec(`DELETE FROM messages`)
+	return err
+}
+
+// CountMessages counts saved transcript messages (for sessionID when > 0, else all).
+func (d *DB) CountMessages(sessionID int64) (int, error) {
+	if d == nil || d.conn == nil {
+		return 0, nil
+	}
+	var count int
+	var err error
+	if sessionID > 0 {
+		err = d.conn.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id = ?`, sessionID).Scan(&count)
+	} else {
+		err = d.conn.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&count)
+	}
+	return count, err
+}
+
 // SearchMessages performs case-insensitive search across all saved transcripts.
 func (d *DB) SearchMessages(query string, limit int) ([]MessageSearchResult, error) {
 	q := strings.TrimSpace(query)
