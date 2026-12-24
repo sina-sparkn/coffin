@@ -5,50 +5,43 @@
 
 ---
 
-## 1. Issues Confirmed and Fixed
+## 1. Fixes Implemented (Final 7-Item Checklist)
 
-1. **P1 — Windows Job Object assignment race** ([shell_windows.go](file:///home/sina/Projects/coffin/internal/tui/shell_windows.go), [shell.go](file:///home/sina/Projects/coffin/internal/tui/shell.go), [shell_unix.go](file:///home/sina/Projects/coffin/internal/tui/shell_unix.go))
-   - Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) is now created *before* spawning `cmd.exe`.
-   - Process is launched suspended (`CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT`) with inheritable stdout/stderr pipe (`StdOutput` + `StdErr`), parent read handle marked non-inheritable.
-   - Process handle is assigned to the Job Object *before* `ResumeThread`; partial initialization failures terminate the process and close all handles.
-   - Completion drains pipe output and terminates any remaining job members before closing `job` and `pi.Process`.
-2. **P1 — Legacy history silent loss on first append** ([db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
-   - `LoadHistory()` performs a one-time atomic migration/merge from the legacy unhashed path into the new hashed path (`writeHistoryAtomic` with temp file + `Sync()` + `Close()` + `os.Rename()`), writing a `.legacy-migrated` marker and leaving the legacy file untouched.
-   - Handles empty, missing, and malformed legacy entries without dropping valid entries.
-   - Deterministic merge prevents duplicates even when both files exist or migration is repeated.
-   - If migration fails, legacy entries remain visible in memory and `h.lastErr` records the failure so retry works cleanly.
-3. **P2 — Universal conversation block identity invariant** ([types.go](file:///home/sina/Projects/coffin/internal/tui/types.go), [conversation.go](file:///home/sina/Projects/coffin/internal/tui/conversation.go), [app.go](file:///home/sina/Projects/coffin/internal/tui/app.go), [sessions.go](file:///home/sina/Projects/coffin/internal/tui/sessions.go))
-   - Eliminated all 12 remaining direct `s.blocks = append(...)` sites; every block creation now routes through `s.appendBlock()`.
-   - Switched `s.toolIndex` from `map[string]int` to `map[string]uint64` (block IDs rather than mutable slice indexes).
-   - Added `s.clearBlocks()` preserving `s.nextBlockID` so IDs are never reused after `/clear`.
-4. **P2 — Uncertain history write/close duplicate prevention** ([db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
-   - Added backward-compatible optional `id` field on JSONL history entries (`{"id","text","at"}`).
-   - Tracks `uncertainID`/`uncertainText` when `Write()` completes bytes but `Close()` returns an error.
-   - On retry, checks whether `uncertainID` already landed on disk (`fileContainsEntryID`); if present, reconciles in-memory state and returns `nil` without writing a duplicate.
-5. **Cross-platform struct typo caught by compiler**
-   - Fixed `syscall.StartupInfo` field name `StdError` → `StdErr` in `internal/tui/shell_windows.go`.
+1. **Prevent migration from overwriting unreadable files** ([db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
+   - `LoadHistory()` aborts migration and refuses to overwrite `path` or write `.legacy-migrated` whenever reading an existing destination file or legacy file fails with a non-`ErrNotExist` error.
+2. **Recoverable migration when destination disappears** ([db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
+   - `needMigration := markerErr != nil || errors.Is(curStatErr, os.ErrNotExist)` ensures missing destination files are automatically re-migrated from the intact legacy file even if `.legacy-migrated` already exists.
+3. **Cross-process history synchronization** ([lock_unix.go](file:///home/sina/Projects/coffin/internal/store/lock_unix.go), [lock_windows.go](file:///home/sina/Projects/coffin/internal/store/lock_windows.go), [db.go](file:///home/sina/Projects/coffin/internal/store/db.go))
+   - Serializes `LoadHistory()` migration/reads and `defaultAppendFile()` appends using a sibling `.lock` file (`syscall.Flock` on Unix, Win32 `LockFileEx`/`UnlockFileEx` on Windows). Zero new dependencies.
+   - Only locks on load when either the destination or legacy file exists so unused projects do not create empty state directories.
+4. **Strengthened Windows subprocess integration tests** ([shell_windows_test.go](file:///home/sina/Projects/coffin/internal/tui/shell_windows_test.go))
+   - Covers normal exit `0`, explicit non-zero exit code (`42`), invalid-cwd startup failure, parent+child PID termination verified via `OpenProcess`/`GetExitCodeProcess` (`STILL_ACTIVE`), and concurrent timeout cancellations.
+5. **Windows wait and exit-code error propagation** ([shell_windows.go](file:///home/sina/Projects/coffin/internal/tui/shell_windows.go))
+   - Propagates `WaitForSingleObject` errors / non-`WAIT_OBJECT_0` results and `GetExitCodeProcess` errors instead of ignoring them.
+6. **Prior reliability fixes preserved**
+   - Suspended Windows Job Object creation & assignment before `ResumeThread`.
+   - Universal monotonic conversation block IDs (`appendBlock()`, `clearBlocks()`, `toolIndex` keyed by `uint64`).
+   - Idempotent history entry IDs reconciling uncertain `Write`-ok/`Close`-err retries.
+   - Transactional SQLite migrations, `DB.CheckHealth()`, TUI DB error propagation.
+   - Bounded `fs/read_text_file` (`4 MiB`), atomic `fs/write_text_file`, atomic terminal slot limit (`16`), bounded ACP request semaphore (`16`), non-destructive `CheckLogWritable()`.
 
-## 2. Issues Investigated (No Regression Found)
-- Root confinement & dangling symlink rejection (`internal/acp/prompt.go`).
-- Bounded file reads via `io.LimitReader` on open descriptor (`internal/acp/fs_terminal.go`).
-- Atomic `writeTextFile` preserving file permissions (`internal/acp/fs_terminal.go`).
-- Atomic terminal slot reservation (`internal/acp/fs_terminal.go`).
-- Bounded `reqSem` incoming RPC request concurrency (`internal/acp/client.go`).
-- Transactional SQLite schema creation/migration + `DB.CheckHealth()` (`internal/store/db.go`).
-- Non-destructive `CheckLogWritable()` + expanded `coffin doctor` (`internal/acp/lifecycle.go`, `main.go`).
-- TUI database error propagation (`internal/tui/navigation.go`, `internal/tui/sessions.go`).
+## 2. Verification Results
 
-## 3. New Regression Tests Added
-- [internal/store/db_extra_test.go](file:///home/sina/Projects/coffin/internal/store/db_extra_test.go): `TestLegacyHistoryMigrationAndMerge`, `TestHistoryCloseFailureRetryNoDuplicate`.
-- [internal/tui/shell_test.go](file:///home/sina/Projects/coffin/internal/tui/shell_test.go): `TestUniversalBlockIdentityInvariant`.
-- [internal/tui/shell_windows_test.go](file:///home/sina/Projects/coffin/internal/tui/shell_windows_test.go): `TestWindowsJobObjectCancelsTreeAndNormalCompletion` (`//go:build windows`).
+- **`./tests/run.sh`** (`go vet . ./internal/... ./tests/...` + `go test -race . ./internal/... ./tests/...`): **PASS**
+  - `coffin/internal/acp`: `ok` (cached)
+  - `coffin/internal/agents`: `ok` (cached)
+  - `coffin/internal/store`: `ok` (`1.112s`, includes `TestHistoryMigrationDoesNotOverwriteUnreadableAndRecoversDeleted` and `TestHistoryCrossProcessLockSerializes`)
+  - `coffin/internal/styles`: `ok` (cached)
+  - `coffin/internal/tui`: `ok` (`4.567s`)
+  - `coffin/tests`: `ok` (cached)
+- **Cross-platform builds & Windows test binaries**: **PASS**
+  - `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`
+  - `GOOS=windows GOARCH=amd64 go test -c ./internal/tui`
+  - `GOOS=windows GOARCH=amd64 go test -c ./internal/store`
 
-## 4. Verification Status
-- `./tests/run.sh` (`go vet . ./internal/... ./tests/...` + `go test -race . ./internal/... ./tests/...`): **PASS** (`internal/tui` `5.706s`; `internal/acp`, `internal/agents`, `internal/store`, `internal/styles`, `tests` all `ok`).
-- **Cross-platform builds** (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`, and `GOOS=windows GOARCH=amd64 go test -c ./internal/tui`): **PASS** (`ALL 6 PLATFORM BUILDS + WINDOWS TEST BINARY OK`).
+## 3. Environment Limitations
 
-## 5. Blocked by Environment / Known Limitations
-- **Native Windows runtime tests**: `TestWindowsJobObjectCancelsTreeAndNormalCompletion` cannot execute natively on this Linux host (cross-compilation verified only). Run `go test -v -race ./internal/tui` on a Windows machine before tagging final `v1.0.0`.
-- **Module-root `go test ./...`**: Still fails only due to the empty non-Go fixture `inspires/terminal-icons/tests/TestItems/foo.go` inside the gitignored `inspires/` directory (`./tests/run.sh` excludes it).
-- **Local conversation transcript storage**: SQLite stores session metadata only; resuming transcripts depends on agent ACP `loadSession`.
-- **Nerd Font dependency**: `internal/tui/icons.go` assumes a Nerd Font terminal.
+- **Native Windows runtime tests**: This host is `linux/amd64`; `TestWindowsJobObjectCancelsTreeAndNormalCompletion` and `LockFileEx` were cross-compiled cleanly, not executed natively on Windows. Run `go test -v -race ./internal/tui ./internal/store` on a Windows host before tagging `v1.0.0`.
+- **Module-root `go test ./...`**: Still fails only because `inspires/terminal-icons/tests/TestItems/foo.go` is an empty non-Go fixture inside the gitignored `inspires/` directory (`./tests/run.sh` excludes it).
+- **Session storage**: SQLite persists session metadata only; transcript restoration requires agent ACP `loadSession`.
+- **Icons**: File-type icons in `internal/tui/icons.go` assume a Nerd Font terminal.

@@ -358,3 +358,86 @@ func TestHistoryCloseFailureRetryNoDuplicate(t *testing.T) {
 		t.Fatalf("expected exactly 1 line on disk (no duplicate), got %d (err=%v)", len(entries), err)
 	}
 }
+
+func TestHistoryMigrationDoesNotOverwriteUnreadableAndRecoversDeleted(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+
+	// 1. Recovery when destination file disappears while .legacy-migrated marker still exists.
+	proj := "/proj/recover-deleted"
+	hashed, legacy := historyDirName(proj)
+	legacyFile := filepath.Join(stateDir, "coffin", "history", legacy, "prompt.jsonl")
+	newFile := filepath.Join(stateDir, "coffin", "history", hashed, "prompt.jsonl")
+	markerFile := newFile + ".legacy-migrated"
+	if err := os.MkdirAll(filepath.Dir(legacyFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyFile, []byte(`{"text":"recovered-entry","at":"2026-01-01T00:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(markerFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerFile, []byte("2026-01-01T00:00:00Z\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Destination file is missing, so LoadHistory must re-migrate from legacyPath.
+	rh := LoadHistory(proj, "prompt")
+	if got := rh.Items(); len(got) != 1 || got[0] != "recovered-entry" {
+		t.Fatalf("expected recovery from legacy after destination disappeared, got %v (err=%v)", got, rh.Err())
+	}
+	if _, err := os.Stat(newFile); err != nil {
+		t.Fatalf("expected destination file recreated: %v", err)
+	}
+
+	// 2. Unreadable existing destination file must NOT be overwritten by migration.
+	unreadableProj := "/proj/unreadable-dest"
+	uHashed, uLegacy := historyDirName(unreadableProj)
+	uLegacyFile := filepath.Join(stateDir, "coffin", "history", uLegacy, "prompt.jsonl")
+	uNewFile := filepath.Join(stateDir, "coffin", "history", uHashed, "prompt.jsonl")
+	if err := os.MkdirAll(filepath.Dir(uLegacyFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(uNewFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uLegacyFile, []byte(`{"text":"legacy-one","at":"2026-01-01T00:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Write a >1 MiB line in destination so readHistoryFile fails with scanner error.
+	origDest := `{"text":"` + strings.Repeat("Z", 1024*1024+32) + `"}` + "\n"
+	if err := os.WriteFile(uNewFile, []byte(origDest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uh := LoadHistory(unreadableProj, "prompt")
+	if uh.Err() == nil || !strings.Contains(uh.Err().Error(), "aborted") {
+		t.Fatalf("expected migration aborted error on unreadable destination, got %v", uh.Err())
+	}
+	after, err := os.ReadFile(uNewFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != origDest {
+		t.Fatal("migration overwrote unreadable destination file!")
+	}
+}
+
+func TestHistoryCrossProcessLockSerializes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prompt.jsonl")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			payload := []byte(`{"text":"entry-` + string(rune('a'+n)) + `"}` + "\n")
+			if wrote, err := defaultAppendFile(path, payload); err != nil || !wrote {
+				t.Errorf("defaultAppendFile %d failed: wrote=%v err=%v", n, wrote, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	entries, malformed, err := readHistoryFile(path)
+	if err != nil || malformed != 0 || len(entries) != 8 {
+		t.Fatalf("expected 8 clean locked entries, got %d malformed=%d err=%v", len(entries), malformed, err)
+	}
+}

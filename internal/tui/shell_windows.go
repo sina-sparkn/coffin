@@ -190,16 +190,23 @@ func execShellProcess(runCtx context.Context, cwd, command string, buf *shellBuf
 		}
 	}()
 
-	_, _ = syscall.WaitForSingleObject(pi.Process, syscall.INFINITE)
+	event, waitErr := syscall.WaitForSingleObject(pi.Process, syscall.INFINITE)
 	close(waitDone)
 
 	// Ensure any surviving descendants are terminated before returning.
 	_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
 	<-drainDone
 
+	if waitErr != nil {
+		return -1, fmt.Errorf("WaitForSingleObject: %w", waitErr)
+	}
+	if event != syscall.WAIT_OBJECT_0 {
+		return -1, fmt.Errorf("WaitForSingleObject returned unexpected state %d", event)
+	}
+
 	var exitCode uint32
 	if err := syscall.GetExitCodeProcess(pi.Process, &exitCode); err != nil {
-		return -1, nil
+		return -1, fmt.Errorf("GetExitCodeProcess: %w", err)
 	}
 	return int(exitCode), nil
 }

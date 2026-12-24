@@ -507,23 +507,29 @@ func defaultAppendFile(path string, payload []byte) (wrote bool, err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return false, err
-	}
-	n, err := f.Write(payload)
-	if err == nil && n != len(payload) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
-		_ = f.Close()
-		return n > 0, err
-	}
-	if err := f.Close(); err != nil {
-		// Write completed before Close failed: caller must reconcile before retry.
-		return true, err
-	}
-	return true, nil
+	err = withHistoryFileLock(path, func() error {
+		f, openErr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if openErr != nil {
+			return openErr
+		}
+		n, writeErr := f.Write(payload)
+		if writeErr == nil && n != len(payload) {
+			writeErr = io.ErrShortWrite
+		}
+		if writeErr != nil {
+			wrote = n > 0
+			_ = f.Close()
+			return writeErr
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			// Write completed before Close failed: caller must reconcile before retry.
+			wrote = true
+			return closeErr
+		}
+		wrote = true
+		return nil
+	})
+	return wrote, err
 }
 
 func LoadHistory(projectRoot, kind string) *History {
@@ -535,57 +541,86 @@ func LoadHistory(projectRoot, kind string) *History {
 
 	h := &History{path: path, appendFn: defaultAppendFile}
 
-	_, markerErr := os.Stat(markerPath)
-	migrated := markerErr == nil
+	// Only lock when either the destination directory or legacy file exists,
+	// avoiding creating empty state directories for unused projects.
+	_, newStatErr := os.Stat(path)
+	_, legacyStatErr := os.Stat(legacyPath)
+	needLock := !errors.Is(newStatErr, os.ErrNotExist) || !errors.Is(legacyStatErr, os.ErrNotExist)
 
-	var legacyEntries []historyEntry
-	legacyExists := false
-	legacyMalformed := 0
-	if !migrated {
-		if _, err := os.Stat(legacyPath); err == nil {
-			legacyExists = true
-			var readErr error
-			legacyEntries, legacyMalformed, readErr = readHistoryFile(legacyPath)
-			if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-				h.lastErr = readErr
+	loadFn := func() error {
+		_, markerErr := os.Stat(markerPath)
+		_, curStatErr := os.Stat(path)
+		// Recover automatically if the destination file disappeared even when
+		// a previous migration marker exists.
+		needMigration := markerErr != nil || errors.Is(curStatErr, os.ErrNotExist)
+
+		var legacyEntries []historyEntry
+		legacyExists := false
+		legacyMalformed := 0
+		var legacyErr error
+		if needMigration {
+			if _, err := os.Stat(legacyPath); err == nil {
+				legacyExists = true
+				legacyEntries, legacyMalformed, legacyErr = readHistoryFile(legacyPath)
+				if legacyErr != nil && !errors.Is(legacyErr, os.ErrNotExist) {
+					h.lastErr = legacyErr
+				}
 			}
 		}
-	}
 
-	curEntries, curMalformed, curErr := readHistoryFile(path)
-	if curErr != nil && !errors.Is(curErr, os.ErrNotExist) {
-		h.lastErr = curErr
-	}
+		curEntries, curMalformed, curErr := readHistoryFile(path)
+		curUnreadable := curErr != nil && !errors.Is(curErr, os.ErrNotExist)
+		if curUnreadable && h.lastErr == nil {
+			h.lastErr = curErr
+		}
 
-	var finalEntries []historyEntry
-	totalMalformed := curMalformed
-	if legacyExists {
-		totalMalformed += legacyMalformed
-		finalEntries = mergeHistoryEntries(legacyEntries, curEntries)
-		// Atomically migrate/merge into the new hashed file without destroying legacyPath.
-		if len(finalEntries) > 0 {
-			if err := writeHistoryAtomic(path, finalEntries); err != nil {
-				if h.lastErr == nil {
-					h.lastErr = fmt.Errorf("legacy history migration failed: %w", err)
+		var finalEntries []historyEntry
+		totalMalformed := curMalformed
+		if legacyExists {
+			totalMalformed += legacyMalformed
+			finalEntries = mergeHistoryEntries(legacyEntries, curEntries)
+			// Never overwrite an unreadable existing destination file or migrate
+			// from an unreadable legacy file, to prevent destroying saved data.
+			switch {
+			case curUnreadable:
+				h.lastErr = fmt.Errorf("legacy history migration aborted (destination unreadable): %w", curErr)
+			case legacyErr != nil && !errors.Is(legacyErr, os.ErrNotExist):
+				h.lastErr = fmt.Errorf("legacy history migration aborted (legacy unreadable): %w", legacyErr)
+			case len(finalEntries) > 0:
+				if err := writeHistoryAtomic(path, finalEntries); err != nil {
+					if h.lastErr == nil {
+						h.lastErr = fmt.Errorf("legacy history migration failed: %w", err)
+					}
+				} else if err := writeMarkerAtomic(markerPath); err != nil && h.lastErr == nil {
+					h.lastErr = fmt.Errorf("legacy history marker failed: %w", err)
 				}
-			} else if err := writeMarkerAtomic(markerPath); err != nil && h.lastErr == nil {
-				h.lastErr = fmt.Errorf("legacy history marker failed: %w", err)
+			case legacyMalformed == 0 && errors.Is(curErr, os.ErrNotExist):
+				// Empty legacy file: mark migrated without creating an empty file.
+				if err := os.MkdirAll(filepath.Dir(markerPath), 0o700); err == nil {
+					_ = writeMarkerAtomic(markerPath)
+				}
 			}
-		} else if legacyMalformed == 0 && curErr != nil && errors.Is(curErr, os.ErrNotExist) {
-			// Empty legacy file: mark migrated without creating an unnecessary empty file.
-			if err := os.MkdirAll(filepath.Dir(markerPath), 0o700); err == nil {
-				_ = writeMarkerAtomic(markerPath)
-			}
+		} else {
+			finalEntries = curEntries
+		}
+
+		for _, e := range finalEntries {
+			h.items = append(h.items, e.Text)
+		}
+		if h.lastErr == nil && totalMalformed > 0 {
+			h.lastErr = fmt.Errorf("%d malformed history line(s) skipped", totalMalformed)
+		}
+		return nil
+	}
+
+	if needLock {
+		if err := withHistoryFileLock(path, loadFn); err != nil && h.lastErr == nil {
+			// Fall back to unlocked read if lock creation fails so history remains readable.
+			h.lastErr = fmt.Errorf("history lock failed: %w", err)
+			_ = loadFn()
 		}
 	} else {
-		finalEntries = curEntries
-	}
-
-	for _, e := range finalEntries {
-		h.items = append(h.items, e.Text)
-	}
-	if h.lastErr == nil && totalMalformed > 0 {
-		h.lastErr = fmt.Errorf("%d malformed history line(s) skipped", totalMalformed)
+		_ = loadFn()
 	}
 	return h
 }
