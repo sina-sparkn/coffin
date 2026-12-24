@@ -1,5 +1,5 @@
-// Package styles reproduces Crush's Charmtone Pantera identity with Gum-style
-// rounded cards, pill badges, and focused composer borders using Lipgloss v2.
+// Package styles defines Coffin's Charmtone Pantera design system with
+// Gum-inspired rounded cards, semantic pill badges, and focused composer borders.
 package styles
 
 import (
@@ -15,21 +15,10 @@ import (
 	"github.com/aymanbagabas/go-udiff"
 )
 
-const (
-	ToolPending  = "●"
-	ToolSuccess  = "✓"
-	ToolError    = "×"
-	HeaderDiag   = "╱"
-	BorderThick  = "▌"
-	BorderThin   = "│"
-	SectionRule  = "─"
-	TodoDone     = "✓"
-	TodoPending  = "•"
-	TodoProgress = "→"
-)
-
-// Theme holds Crush's Charmtone Pantera tokens and Gum-inspired components.
+// Theme holds Coffin's Charmtone semantic tokens and reusable Lipgloss styles.
 type Theme struct {
+	Palette Palette
+
 	Primary      color.Color
 	Secondary    color.Color
 	Accent       color.Color
@@ -60,6 +49,9 @@ type Theme struct {
 	AgentLabel   lipgloss.Style
 	ThoughtText  lipgloss.Style
 	ShellBlock   lipgloss.Style
+	ToolCard     lipgloss.Style
+	ToolCardDone lipgloss.Style
+	ToolCardFail lipgloss.Style
 	ToolTitle    lipgloss.Style
 	ToolParam    lipgloss.Style
 	ToolBody     lipgloss.Style
@@ -111,168 +103,165 @@ type Theme struct {
 
 // Default builds Coffin's Charmtone Pantera + Gum theme.
 func Default() Theme {
-	primary := tone.Charple
-	secondary := tone.Dolly
-	accent := tone.Bok
-	bgBase := tone.Pepper
-	bgSurface := tone.BBQ
-	bgElevated := tone.Char
-	fgBase := tone.Sash
-	fgSubtle := tone.Smoke
-	fgMuted := tone.Squid
-	fgMostSubtle := tone.Oyster
-	onPrimary := tone.Butter
-	success := tone.Julep
-	successSubtle := tone.Bok
-	errColor := tone.Sriracha
-	destructive := tone.Coral
-	warning := tone.Mustard
-	info := tone.Malibu
-
-	diffAddFg := lipgloss.Color("#629657")
-	diffDelFg := lipgloss.Color("#a45c59")
+	p := DefaultPalette()
+	diffAddFg := p.DiffAddFg
+	diffDelFg := p.DiffDelFg
 
 	return Theme{
-		Primary:      primary,
-		Secondary:    secondary,
-		Accent:       accent,
-		BgBase:       bgBase,
-		BgSurface:    bgSurface,
-		BgElevated:   bgElevated,
-		FgBase:       fgBase,
-		FgSubtle:     fgSubtle,
-		FgMuted:      fgMuted,
-		FgMostSubtle: fgMostSubtle,
-		OnPrimary:    onPrimary,
-		Success:      success,
-		Error:        errColor,
-		Destructive:  destructive,
-		Warning:      warning,
-		Info:         info,
+		Palette: p,
 
-		HeaderCharm: lipgloss.NewStyle().Foreground(secondary),
-		HeaderDiag:  lipgloss.NewStyle().Foreground(primary),
-		HeaderMeta:  lipgloss.NewStyle().Foreground(fgMuted),
-		HeaderDir:   lipgloss.NewStyle().Foreground(fgSubtle),
-		HeaderSep:   lipgloss.NewStyle().Foreground(fgMostSubtle),
+		Primary:      p.Primary,
+		Secondary:    p.Secondary,
+		Accent:       p.Accent,
+		BgBase:       p.BgBase,
+		BgSurface:    p.BgSurface,
+		BgElevated:   p.BgElevated,
+		FgBase:       p.FgBase,
+		FgSubtle:     p.FgSubtle,
+		FgMuted:      p.FgMuted,
+		FgMostSubtle: p.FgMostSubtle,
+		OnPrimary:    p.OnPrimary,
+		Success:      p.Success,
+		Error:        p.Error,
+		Destructive:  p.Destructive,
+		Warning:      p.Warning,
+		Info:         p.Info,
+
+		HeaderCharm: lipgloss.NewStyle().Foreground(p.Secondary).Bold(true),
+		HeaderDiag:  lipgloss.NewStyle().Foreground(p.BorderMuted),
+		HeaderMeta:  lipgloss.NewStyle().Foreground(p.FgMuted),
+		HeaderDir:   lipgloss.NewStyle().Foreground(p.FgSubtle),
+		HeaderSep:   lipgloss.NewStyle().Foreground(p.FgMostSubtle),
 
 		TabActive: lipgloss.NewStyle().
-			Foreground(onPrimary).
-			Background(primary).
+			Foreground(p.OnPrimary).
+			Background(p.Primary).
 			Bold(true).
 			Padding(0, 1),
 		TabInactive: lipgloss.NewStyle().
-			Foreground(fgMuted).
-			Background(bgElevated).
+			Foreground(p.FgMuted).
+			Background(p.BgElevated).
 			Padding(0, 1),
 
 		UserBlock: lipgloss.NewStyle().
 			Border(lipgloss.Border{Left: BorderThick}, false, false, false, true).
-			BorderForeground(primary).
-			Background(bgSurface).
+			BorderForeground(p.Primary).
+			Background(p.BgSurface).
 			Padding(0, 1).
-			Foreground(fgBase),
+			Foreground(p.FgBase),
 		AgentLabel: lipgloss.NewStyle().
-			Foreground(secondary).
+			Foreground(p.Secondary).
 			Bold(true),
 		ThoughtText: lipgloss.NewStyle().
 			Border(lipgloss.Border{Left: BorderThin}, false, false, false, true).
-			BorderForeground(tone.Iron).
+			BorderForeground(p.BorderMuted).
 			PaddingLeft(1).
-			Foreground(fgMuted).
+			Foreground(p.FgMuted).
 			Italic(true),
 		ShellBlock: lipgloss.NewStyle().
 			Border(lipgloss.Border{Left: BorderThick}, false, false, false, true).
-			BorderForeground(tone.Hazy).
-			Background(bgSurface).
+			BorderForeground(p.ShellAccent).
+			Background(p.BgSurface).
 			Padding(0, 1).
-			Foreground(fgBase),
+			Foreground(p.FgBase),
+		ToolCard: lipgloss.NewStyle().
+			Border(lipgloss.Border{Left: BorderThin}, false, false, false, true).
+			BorderForeground(p.Info).
+			PaddingLeft(1),
+		ToolCardDone: lipgloss.NewStyle().
+			Border(lipgloss.Border{Left: BorderThin}, false, false, false, true).
+			BorderForeground(p.Success).
+			PaddingLeft(1),
+		ToolCardFail: lipgloss.NewStyle().
+			Border(lipgloss.Border{Left: BorderThin}, false, false, false, true).
+			BorderForeground(p.Error).
+			PaddingLeft(1),
 
-		ToolTitle:   lipgloss.NewStyle().Foreground(info).Bold(true),
-		ToolParam:   lipgloss.NewStyle().Foreground(fgMuted),
-		ToolBody:    lipgloss.NewStyle().PaddingLeft(2).Foreground(fgSubtle),
+		ToolTitle:   lipgloss.NewStyle().Foreground(p.Info).Bold(true),
+		ToolParam:   lipgloss.NewStyle().Foreground(p.FgMuted),
+		ToolBody:    lipgloss.NewStyle().PaddingLeft(1).Foreground(p.FgSubtle),
 		IconPending: lipgloss.NewStyle().Foreground(tone.Guac),
-		IconSuccess: lipgloss.NewStyle().Foreground(success),
-		IconError:   lipgloss.NewStyle().Foreground(errColor),
-		PlanDone:    lipgloss.NewStyle().Foreground(success),
+		IconSuccess: lipgloss.NewStyle().Foreground(p.Success),
+		IconError:   lipgloss.NewStyle().Foreground(p.Error),
+		PlanDone:    lipgloss.NewStyle().Foreground(p.Success),
 		PlanActive:  lipgloss.NewStyle().Foreground(tone.Guac).Bold(true),
-		PlanPending: lipgloss.NewStyle().Foreground(fgMuted),
+		PlanPending: lipgloss.NewStyle().Foreground(p.FgMuted),
 
-		PromptNormalIcon: lipgloss.NewStyle().Foreground(success).Bold(true).SetString(" > "),
+		PromptNormalIcon: lipgloss.NewStyle().Foreground(p.Success).Bold(true).SetString(" > "),
 		PromptNormalDots: lipgloss.NewStyle().Foreground(tone.Guac).SetString(" · "),
-		PromptShellIcon:  lipgloss.NewStyle().Foreground(tone.Salt).Background(tone.Hazy).Bold(true).SetString(" ! "),
-		PromptShellDots:  lipgloss.NewStyle().Foreground(tone.Hazy).SetString(" · "),
+		PromptShellIcon:  lipgloss.NewStyle().Foreground(tone.Salt).Background(p.ShellAccent).Bold(true).SetString(" ! "),
+		PromptShellDots:  lipgloss.NewStyle().Foreground(p.ShellAccent).SetString(" · "),
 
 		HeroCard: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(primary).
-			Background(bgSurface).
+			BorderForeground(p.Primary).
+			Background(p.BgSurface).
 			Padding(0, 2),
 		FilterBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(primary).
+			BorderForeground(p.Primary).
 			Padding(0, 1),
 		ComposerBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(primary).
+			BorderForeground(p.Primary).
 			Padding(0, 1),
 		ComposerShl: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(tone.Hazy).
+			BorderForeground(p.ShellAccent).
 			Padding(0, 1),
 		ComposerBlur: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(tone.Iron).
+			BorderForeground(p.BorderMuted).
 			Padding(0, 1),
 		DirChip: lipgloss.NewStyle().
-			Background(bgElevated).
-			Foreground(fgBase).
+			Background(p.BgElevated).
+			Foreground(p.FgBase).
 			Padding(0, 1),
 		RowSelected: lipgloss.NewStyle().
-			Background(bgElevated).
-			Foreground(fgBase).
+			Background(p.SelectionBg).
+			Foreground(p.FgBase).
 			Bold(true),
 		KeyChip: lipgloss.NewStyle().
-			Background(bgElevated).
-			Foreground(successSubtle).
+			Background(p.BgElevated).
+			Foreground(p.Accent).
 			Bold(true).
 			Padding(0, 1),
 
 		SidebarBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(primary).
+			BorderForeground(p.Primary).
 			Padding(0, 1),
-		SectionTitle: lipgloss.NewStyle().Foreground(fgSubtle).Bold(true),
-		SectionLine:  lipgloss.NewStyle().Foreground(bgElevated),
+		SectionTitle: lipgloss.NewStyle().Foreground(p.FgSubtle).Bold(true),
+		SectionLine:  lipgloss.NewStyle().Foreground(p.BgElevated),
 
 		DialogBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(primary).
-			Background(bgSurface).
+			BorderForeground(p.Primary).
+			Background(p.BgSurface).
 			Padding(1, 2),
-		DialogTitle:  lipgloss.NewStyle().Foreground(secondary).Bold(true),
-		BadgePrimary: lipgloss.NewStyle().Background(primary).Foreground(onPrimary).Bold(true).Padding(0, 1),
-		BadgeSubtle:  lipgloss.NewStyle().Background(bgElevated).Foreground(fgSubtle).Padding(0, 1),
-		BadgeSuccess: lipgloss.NewStyle().Background(success).Foreground(bgBase).Bold(true).Padding(0, 1),
-		BadgeInfo:    lipgloss.NewStyle().Background(info).Foreground(bgBase).Bold(true).Padding(0, 1),
-		BadgeError:   lipgloss.NewStyle().Background(destructive).Foreground(onPrimary).Bold(true).Padding(0, 1),
-		BadgeWarn:    lipgloss.NewStyle().Background(warning).Foreground(bgBase).Bold(true).Padding(0, 1),
-		BtnAllow:     lipgloss.NewStyle().Background(success).Foreground(bgBase).Bold(true).Padding(0, 1),
-		BtnReject:    lipgloss.NewStyle().Background(destructive).Foreground(onPrimary).Bold(true).Padding(0, 1),
-		Spinner:      lipgloss.NewStyle().Foreground(secondary).Bold(true),
-		Subtle:       lipgloss.NewStyle().Foreground(fgSubtle),
-		Muted:        lipgloss.NewStyle().Foreground(fgMuted),
-		Key:          lipgloss.NewStyle().Foreground(successSubtle).Bold(true),
+		DialogTitle:  lipgloss.NewStyle().Foreground(p.Secondary).Bold(true),
+		BadgePrimary: lipgloss.NewStyle().Background(p.Primary).Foreground(p.OnPrimary).Bold(true).Padding(0, 1),
+		BadgeSubtle:  lipgloss.NewStyle().Background(p.BgElevated).Foreground(p.FgSubtle).Padding(0, 1),
+		BadgeSuccess: lipgloss.NewStyle().Background(p.Success).Foreground(p.BgBase).Bold(true).Padding(0, 1),
+		BadgeInfo:    lipgloss.NewStyle().Background(p.Info).Foreground(p.BgBase).Bold(true).Padding(0, 1),
+		BadgeError:   lipgloss.NewStyle().Background(p.Destructive).Foreground(p.OnPrimary).Bold(true).Padding(0, 1),
+		BadgeWarn:    lipgloss.NewStyle().Background(p.Warning).Foreground(p.BgBase).Bold(true).Padding(0, 1),
+		BtnAllow:     lipgloss.NewStyle().Background(p.Success).Foreground(p.BgBase).Bold(true).Padding(0, 1),
+		BtnReject:    lipgloss.NewStyle().Background(p.Destructive).Foreground(p.OnPrimary).Bold(true).Padding(0, 1),
+		Spinner:      lipgloss.NewStyle().Foreground(p.Secondary).Bold(true),
+		Subtle:       lipgloss.NewStyle().Foreground(p.FgSubtle),
+		Muted:        lipgloss.NewStyle().Foreground(p.FgMuted),
+		Key:          lipgloss.NewStyle().Foreground(p.Accent).Bold(true),
 
 		DiffAddFg: diffAddFg,
-		DiffAddBg: blendTint(diffAddFg, bgBase, 0.20),
+		DiffAddBg: blendTint(p.DiffAddBase, p.BgBase, 0.25),
 		DiffDelFg: diffDelFg,
-		DiffDelBg: blendTint(diffDelFg, bgBase, 0.15),
-		DiffHunk:  lipgloss.NewStyle().Foreground(info).Bold(true),
+		DiffDelBg: blendTint(p.DiffDelBase, p.BgBase, 0.22),
+		DiffHunk:  lipgloss.NewStyle().Foreground(p.Info).Bold(true),
 	}
 }
 
-// TextareaStyles mirrors Crush's s.Editor.Textarea styling.
+// TextareaStyles configures the prompt composer textarea.
 func (t Theme) TextareaStyles() textarea.Styles {
 	base := lipgloss.NewStyle().Foreground(t.FgBase)
 	return textarea.Styles{
@@ -302,7 +291,7 @@ func (t Theme) TextareaStyles() textarea.Styles {
 	}
 }
 
-// TextInputStyles mirrors Crush's launcher/filter input styling.
+// TextInputStyles configures launcher, filter, and modal inputs.
 func (t Theme) TextInputStyles() textinput.Styles {
 	return textinput.Styles{
 		Focused: textinput.StyleState{
@@ -323,7 +312,7 @@ func (t Theme) TextInputStyles() textinput.Styles {
 	}
 }
 
-// blendTint blends fg over bg in CIELAB, matching Crush's deriveDiffColors.
+// blendTint blends fg over bg in CIELAB space.
 func blendTint(fg, bg color.Color, fraction float64) color.Color {
 	const steps = 101
 	ramp := lipgloss.Blend1D(steps, fg, bg)
@@ -356,7 +345,7 @@ func Truncate(s string, maxWidth int) string {
 	return b.String()
 }
 
-// Gradient renders s with a bold horizontal Dolly→Charple gradient like Crush's wordmark.
+// Gradient renders s with a bold horizontal Dolly→Charple gradient.
 func (t Theme) Gradient(s string) string {
 	runes := []rune(s)
 	if len(runes) == 0 {
@@ -373,13 +362,12 @@ func (t Theme) Gradient(s string) string {
 	return b.String()
 }
 
-// CrushAnimFrame renders Crush's signature 15-cell cycling scrambled-rune
-// gradient animation (Charple→Dolly) with staggered '.' entrance and a subtle
-// Oyster elapsed timer suffix. Matches inspires/crush/internal/ui/anim/anim.go.
-func (t Theme) CrushAnimFrame(frame int, elapsed string) string {
+// CoffinAnimFrame renders Coffin's inline animated pulse indicator with a
+// gradient ramp and elapsed timer.
+func (t Theme) CoffinAnimFrame(frame int, elapsed string) string {
 	const (
 		size          = 15
-		maxBirthSteps = 20
+		maxBirthSteps = 16
 		runes         = "0123456789abcdefABCDEF~!@#$£€%^&*()+=_"
 	)
 	alphabet := []rune(runes)
@@ -394,7 +382,6 @@ func (t Theme) CrushAnimFrame(frame int, elapsed string) string {
 			b.WriteString(st.Render("."))
 			continue
 		}
-		// Deterministic pseudo-random glyph cycle per column & frame.
 		idx := ((frame*11 + i*17) ^ (frame >> 1)) % len(alphabet)
 		if idx < 0 {
 			idx += len(alphabet)
@@ -408,16 +395,21 @@ func (t Theme) CrushAnimFrame(frame int, elapsed string) string {
 	return b.String()
 }
 
-// RenderHeader renders Crush's signature compact header bar with ╱╱╱ diagonals,
+// CrushAnimFrame delegates to CoffinAnimFrame for compatibility.
+func (t Theme) CrushAnimFrame(frame int, elapsed string) string {
+	return t.CoffinAnimFrame(frame, elapsed)
+}
+
+// RenderHeader renders Coffin's compact top bar with diagonal accent and right metadata,
 // strictly fitting within width.
 func (t Theme) RenderHeader(width int, rightMeta string) string {
 	if width <= 0 {
 		return ""
 	}
-	brand := t.HeaderCharm.Render(" Coffin") + " " + t.Gradient("ACP") + " "
+	brand := " " + t.HeaderCharm.Render(BrandMark+" Coffin") + " " + t.Gradient("ACP") + " "
 	brandW := lipgloss.Width(brand)
 	if width <= brandW+4 {
-		return Truncate(" Coffin ACP", width)
+		return Truncate(" "+BrandMark+" Coffin", width)
 	}
 	minDiags := 3
 	maxMetaW := max(0, width-brandW-minDiags-1)
@@ -428,7 +420,7 @@ func (t Theme) RenderHeader(width int, rightMeta string) string {
 	return brand + t.HeaderDiag.Render(strings.Repeat(HeaderDiag, diagCount)) + " " + meta
 }
 
-// RenderDiff formats oldText→newText as a Crush-tinted unified diff.
+// RenderDiff formats oldText→newText as a Charmtone-tinted unified diff.
 func (t Theme) RenderDiff(path, oldText, newText string, maxWidth int) string {
 	u := udiff.Unified(path, path, oldText, newText)
 	if u == "" {
@@ -437,7 +429,7 @@ func (t Theme) RenderDiff(path, oldText, newText string, maxWidth int) string {
 	if maxWidth < 12 {
 		maxWidth = 12
 	}
-	bandW := min(maxWidth, 60)
+	bandW := min(maxWidth, 64)
 	addStyle := lipgloss.NewStyle().Foreground(t.DiffAddFg).Background(t.DiffAddBg)
 	delStyle := lipgloss.NewStyle().Foreground(t.DiffDelFg).Background(t.DiffDelBg)
 	lines := strings.Split(strings.TrimSuffix(u, "\n"), "\n")

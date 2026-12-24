@@ -21,7 +21,7 @@ func main() {
 
 	root := &cobra.Command{
 		Use:   "coffin [path]",
-		Short: "Universal ACP AI agent shell with Crush's Charmtone look",
+		Short: "Universal ACP AI agent shell with Charmtone Pantera styling",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cwd, err := resolveDir(args)
@@ -92,9 +92,46 @@ func main() {
 				return nil
 			}
 			for _, s := range list {
-				fmt.Printf("#%-3d %-16s %-22s %s  (%s)\n", s.ID, s.Agent, s.Title, s.LastUsed, s.CWD)
+				fmt.Printf("#%-3d %-16s %-24s %3dp  %s  (%s)\n", s.ID, s.Agent, s.Title, s.PromptCount, s.LastUsed, s.CWD)
 			}
 			return nil
+		},
+	})
+
+	root.AddCommand(&cobra.Command{
+		Use:   "doctor",
+		Short: "Diagnose installed agents, database, logs, and environment",
+		Run: func(cmd *cobra.Command, args []string) {
+			t := styles.Default()
+			fmt.Println(t.Gradient(styles.BrandMark+" COFFIN") + " " + t.Muted.Render("Doctor"))
+			fmt.Printf("  version:   coffin %s (ACP protocol v%d)\n", acp.Version, acp.ProtocolVersion)
+			fmt.Printf("  platform:  %s/%s\n", runtime.GOOS, runtime.GOARCH)
+			fmt.Printf("  state dir: %s\n", store.StateDir())
+			fmt.Printf("  log dir:   %s\n", acp.LogDir())
+			if db, err := store.Open(""); err != nil {
+				fmt.Printf("  database:  %s (%v)\n", t.IconError.Render("error"), err)
+			} else {
+				list, lerr := db.ListSessions(100)
+				_ = db.Close()
+				if lerr != nil {
+					fmt.Printf("  database:  %s (%v)\n", t.IconError.Render("error"), lerr)
+				} else {
+					fmt.Printf("  database:  %s (%d active sessions)\n", t.IconSuccess.Render("ok"), len(list))
+				}
+			}
+			statuses := agents.DiscoverAll()
+			ready := 0
+			for _, st := range statuses {
+				if st.Available {
+					ready++
+				}
+			}
+			fmt.Printf("  agents:    %d/%d detected on PATH\n", ready, len(statuses))
+			for _, st := range statuses {
+				if st.Available {
+					fmt.Printf("    %s %-12s %s\n", t.IconSuccess.Render("✓"), st.Agent.ShortName, t.Muted.Render(st.Path))
+				}
+			}
 		},
 	})
 
@@ -143,10 +180,19 @@ func resolveDir(args []string) (string, error) {
 // commandLine rebuilds a shell command. A single argument is already a full
 // command line; multiple arguments keep their boundaries.
 func commandLine(args []string) string {
-	if len(args) == 1 || runtime.GOOS == "windows" {
-		return strings.Join(args, " ")
+	if len(args) == 1 {
+		return args[0]
 	}
 	out := make([]string, len(args))
+	if runtime.GOOS == "windows" {
+		for i, a := range args {
+			if a == "" || strings.ContainsAny(a, " \t\"") {
+				a = `"` + strings.ReplaceAll(a, `"`, `\"`) + `"`
+			}
+			out[i] = a
+		}
+		return strings.Join(out, " ")
+	}
 	for i, a := range args {
 		if a == "" || strings.ContainsAny(a, " \t\n\"'\\$`&|;<>()*?[]#~") {
 			a = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"

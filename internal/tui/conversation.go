@@ -35,17 +35,18 @@ type block struct {
 	renderS  string
 }
 
-func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, showThoughts bool) string {
+func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, showThoughts, expandTools bool) string {
 	if width < 20 {
 		width = 20
 	}
 	switch b.kind {
 	case blockUser:
+		label := lipgloss.NewStyle().Foreground(t.Accent).Bold(true).Render("you")
 		body := wrapText(b.text, max(12, width-4))
-		return t.UserBlock.Width(width).Render(body)
+		return t.UserBlock.Width(width).Render(label + "\n" + body)
 
 	case blockAgent:
-		label := t.AgentLabel.Render("assistant")
+		label := t.AgentLabel.Render(styles.BrandMark + " assistant")
 		text := strings.TrimRight(b.text, "\n")
 		if text == "" {
 			return label + "\n" + t.Muted.Render("…")
@@ -73,22 +74,26 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 		return t.ThoughtText.Render("thinking\n" + body)
 
 	case blockTool:
-		return renderToolCall(t, b.toolCall, width)
+		return renderToolCall(t, b.toolCall, width, expandTools)
 
 	case blockShell:
-		badge := t.PromptShellIcon.Render() + t.ToolParam.Render(b.cmd)
+		badge := t.PromptShellIcon.Render() + " " + t.ToolParam.Render(b.cmd)
 		if b.exitCode != nil {
 			if *b.exitCode == 0 {
-				badge += " " + t.IconSuccess.Render(styles.ToolSuccess)
+				badge += " " + t.Badge(styles.BadgeKindSuccess, "exit 0")
 			} else {
-				badge += " " + t.IconError.Render(fmt.Sprintf("%s exit %d", styles.ToolError, *b.exitCode))
+				badge += " " + t.Badge(styles.BadgeKindError, fmt.Sprintf("exit %d", *b.exitCode))
 			}
 		}
 		out := strings.TrimRight(b.text, "\n")
 		if out == "" {
 			return t.ShellBlock.Width(width).Render(badge)
 		}
-		out = truncateRunes(out, 4000, "\n… (truncated)")
+		maxRunes := 1600
+		if expandTools {
+			maxRunes = 8000
+		}
+		out = truncateRunes(out, maxRunes, "\n… (truncated — press ctrl+o to expand)")
 		return t.ShellBlock.Width(width).Render(badge + "\n" + t.Subtle.Render(out))
 
 	case blockError:
@@ -99,13 +104,16 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 	}
 }
 
-func renderToolCall(t styles.Theme, tc acp.ToolCall, width int) string {
+func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) string {
 	var icon string
+	card := t.ToolCard
 	switch tc.Status {
 	case "completed":
 		icon = t.IconSuccess.Render(styles.ToolSuccess)
+		card = t.ToolCardDone
 	case "failed":
 		icon = t.IconError.Render(styles.ToolError)
+		card = t.ToolCardFail
 	default:
 		icon = t.IconPending.Render(styles.ToolPending)
 	}
@@ -113,9 +121,9 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int) string {
 	if title == "" {
 		title = "tool call"
 	}
-	header := icon + " " + t.ToolTitle.Render(title)
+	header := icon + " " + t.ToolTitle.Render(styles.Truncate(title, max(12, width-20)))
 	if tc.Kind != "" {
-		header += " " + t.ToolParam.Render("["+tc.Kind+"]")
+		header += " " + t.Badge(styles.BadgeKindSubtle, tc.Kind)
 	}
 	if len(tc.Locations) > 0 {
 		var locs []string
@@ -126,11 +134,19 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int) string {
 				locs = append(locs, l.Path)
 			}
 		}
-		header += " " + t.Muted.Render(strings.Join(locs, ", "))
+		header += " " + t.Muted.Render(styles.Truncate(strings.Join(locs, ", "), max(10, width/2)))
 	}
 
 	var parts []string
 	parts = append(parts, header)
+
+	bodyLimit := 800
+	diffLines := 18
+	if expanded {
+		bodyLimit = 6000
+		diffLines = 200
+	}
+
 	for _, c := range tc.Content {
 		switch c.Type {
 		case "diff":
@@ -138,18 +154,62 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int) string {
 			if c.OldText != nil {
 				old = *c.OldText
 			}
-			diff := t.RenderDiff(c.Path, old, c.NewText, max(20, width-4))
+			diff := t.RenderDiff(c.Path, old, c.NewText, max(20, width-6))
+			if !expanded {
+				diff = limitLines(diff, diffLines)
+			}
 			parts = append(parts, t.ToolBody.Render(diff))
 		case "content":
 			if c.Content != nil && c.Content.Text != "" {
-				txt := truncateRunes(strings.TrimSpace(c.Content.Text), 1200, "\n… (truncated)")
+				txt := strings.TrimSpace(c.Content.Text)
+				if !expanded {
+					txt = truncateRunes(txt, bodyLimit, "\n… (ctrl+o to expand)")
+				} else {
+					txt = truncateRunes(txt, bodyLimit, "\n… (truncated)")
+				}
 				parts = append(parts, t.ToolBody.Render(txt))
 			}
 		case "terminal":
 			parts = append(parts, t.ToolBody.Render(t.Muted.Render("terminal: "+c.TerminalID)))
 		}
 	}
-	return strings.Join(parts, "\n")
+	return card.Render(strings.Join(parts, "\n"))
+}
+
+// formatConversationMarkdown exports a session's conversation as clean Markdown.
+func formatConversationMarkdown(s *session) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n", s.title)
+	fmt.Fprintf(&b, "- **Agent:** %s\n", s.agent.Name)
+	fmt.Fprintf(&b, "- **Directory:** `%s`\n", s.cwd)
+	if s.currentMode != "" {
+		fmt.Fprintf(&b, "- **Mode:** `%s`\n", s.currentMode)
+	}
+	b.WriteString("\n---\n\n")
+	for _, blk := range s.blocks {
+		switch blk.kind {
+		case blockUser:
+			b.WriteString("## You\n\n" + blk.text + "\n\n")
+		case blockAgent:
+			b.WriteString("## Assistant\n\n" + blk.text + "\n\n")
+		case blockThought:
+			b.WriteString("> **Thinking:** " + strings.ReplaceAll(strings.TrimSpace(blk.text), "\n", "\n> ") + "\n\n")
+		case blockTool:
+			fmt.Fprintf(&b, "### Tool: %s (`%s`)\n\n", blk.toolCall.Title, blk.toolCall.Status)
+			for _, c := range blk.toolCall.Content {
+				if c.Type == "content" && c.Content != nil && c.Content.Text != "" {
+					b.WriteString("```\n" + c.Content.Text + "\n```\n\n")
+				} else if c.Type == "diff" {
+					fmt.Fprintf(&b, "Diff: `%s`\n\n", c.Path)
+				}
+			}
+		case blockShell:
+			fmt.Fprintf(&b, "### Shell: `%s`\n\n```\n%s\n```\n\n", blk.cmd, blk.text)
+		case blockError:
+			b.WriteString("**Error:** " + blk.text + "\n\n")
+		}
+	}
+	return b.String()
 }
 
 func truncateRunes(s string, maxRunes int, suffix string) string {
@@ -189,7 +249,6 @@ func wrapText(s string, width int) string {
 		runes := []rune(para)
 		i := 0
 		for i < len(runes) {
-			// Scan a whitespace run or a non-whitespace token.
 			isSpace := runes[i] == ' ' || runes[i] == '\t'
 			j := i
 			for j < len(runes) && (runes[j] == ' ' || runes[j] == '\t') == isSpace {
@@ -202,7 +261,6 @@ func wrapText(s string, width int) string {
 			tw := lipgloss.Width(tok)
 			if lineW == 0 {
 				if !isSpace && tw > width {
-					// Hard-break single long token (URL, path, hash).
 					for _, r := range tok {
 						rw := lipgloss.Width(string(r))
 						if lineW+rw > width && lineW > 0 {

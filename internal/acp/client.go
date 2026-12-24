@@ -10,86 +10,44 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
 const (
-	Version           = "0.1.0"
-	maxLineBytes      = 10 * 1024 * 1024 // matches Toad's 10 MiB stdout limit
-	defaultTermMaxBuf = 256 * 1024
-	maxStderrBuf      = 64 * 1024
+	Version                 = "0.2.0"
+	maxLineBytes            = 10 * 1024 * 1024 // matches Toad's 10 MiB stdout limit
+	defaultTermMaxBuf       = 256 * 1024
+	maxStderrBuf            = 64 * 1024
+	defaultHandshakeTimeout = 30 * time.Second
 )
-
-// EventKind identifies an asynchronous notification emitted by Client.
-type EventKind int
-
-const (
-	EventReady EventKind = iota
-	EventUserChunk
-	EventAgentChunk
-	EventThoughtChunk
-	EventToolCall
-	EventToolCallUpdate
-	EventPlan
-	EventCommands
-	EventMode
-	EventModes
-	EventUsage
-	EventPermission
-	EventTerminal
-	EventError
-	EventExit
-)
-
-// Event is pushed from Client to any frontend (TUI or headless runner).
-type Event struct {
-	Kind      EventKind
-	Text      string
-	ToolCall  ToolCall
-	Plan      []PlanEntry
-	Commands  []AvailableCommand
-	ModeID    string
-	Modes     *SessionModeState
-	Used      int
-	Size      int
-	Cost      *Cost
-	PermID    string
-	PermOpts  []PermissionOption
-	PermReply chan RequestPermissionOutcome
-	TermID    string
-	TermCmd   string
-	TermOut   string
-	TermExit  *int
-	Err       error
-	SessionID string
-}
 
 // Client manages one ACP agent session over line-delimited JSON-RPC 2.0.
 type Client struct {
-	ProjectRoot string
-	AgentName   string
-	Command     string
-	SessionID   string
-	Events      chan Event
+	ProjectRoot      string
+	AgentName        string
+	Command          string
+	SessionID        string
+	HandshakeTimeout time.Duration
+	Events           chan Event
 
 	Capabilities AgentCapabilities
 	Modes        *SessionModeState
+	AuthMethods  []AuthMethod
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	stderr    io.ReadCloser
-	stderrBuf *cappedBuffer
+	ctx        context.Context
+	cancel     context.CancelFunc
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdout     io.ReadCloser
+	stderr     io.ReadCloser
+	stderrBuf  *cappedBuffer
 	stderrDone chan struct{}
+	procDone   chan struct{}
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
@@ -110,57 +68,23 @@ type Client struct {
 	doneOnce sync.Once
 }
 
-type managedTerminal struct {
-	id       string
-	cmd      *exec.Cmd
-	buf      *cappedBuffer
-	done     chan struct{}
-	exitCode *int
-	signal   *string
-	mu       sync.Mutex
-}
-
-type cappedBuffer struct {
-	mu        sync.Mutex
-	limit     int
-	data      []byte
-	truncated bool
-}
-
-func (b *cappedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.data = append(b.data, p...)
-	if b.limit > 0 && len(b.data) > b.limit {
-		drop := len(b.data) - b.limit
-		b.data = append([]byte(nil), b.data[drop:]...)
-		b.truncated = true
-	}
-	return len(p), nil
-}
-
-func (b *cappedBuffer) snapshot() (string, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return string(b.data), b.truncated
-}
-
 // NewClient constructs an ACP Client for a subprocess command.
 func NewClient(projectRoot, agentName, command, resumeSessionID string) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
-		ProjectRoot: projectRoot,
-		AgentName:   agentName,
-		Command:     command,
-		SessionID:   resumeSessionID,
-		Events:      make(chan Event, 512),
-		ctx:         ctx,
-		cancel:      cancel,
-		stderrBuf:   &cappedBuffer{limit: maxStderrBuf},
-		toolCalls:   make(map[string]ToolCall),
-		terminals:   make(map[string]*managedTerminal),
-		stopCh:      make(chan struct{}),
-		done:        make(chan struct{}),
+		ProjectRoot:      projectRoot,
+		AgentName:        agentName,
+		Command:          command,
+		SessionID:        resumeSessionID,
+		HandshakeTimeout: defaultHandshakeTimeout,
+		Events:           make(chan Event, 512),
+		ctx:              ctx,
+		cancel:           cancel,
+		stderrBuf:        &cappedBuffer{limit: maxStderrBuf},
+		toolCalls:        make(map[string]ToolCall),
+		terminals:        make(map[string]*managedTerminal),
+		stopCh:           make(chan struct{}),
+		done:             make(chan struct{}),
 	}
 }
 
@@ -196,13 +120,19 @@ func (c *Client) Start() error {
 		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
+			_ = stdin.Close()
 			return err
 		}
 		stderr, err := cmd.StderrPipe()
 		if err != nil {
+			_ = stdin.Close()
+			_ = stdout.Close()
 			return err
 		}
 		if err := cmd.Start(); err != nil {
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_ = stderr.Close()
 			return fmt.Errorf("start %s: %w", c.AgentName, err)
 		}
 		c.cmd = cmd
@@ -210,7 +140,8 @@ func (c *Client) Start() error {
 		c.stdout = stdout
 		c.stderr = stderr
 		c.stderrDone = make(chan struct{})
-		// Continuously drain stderr so verbose agents (e.g. agy acp) never deadlock on a full pipe.
+		c.procDone = make(chan struct{})
+		// Continuously drain stderr so verbose agents never deadlock on a full pipe.
 		go func() {
 			defer close(c.stderrDone)
 			_, _ = io.Copy(c.stderrBuf, stderr)
@@ -222,48 +153,6 @@ func (c *Client) Start() error {
 	return nil
 }
 
-func (c *Client) openLog() error {
-	var path string
-	if envPath := os.Getenv("COFFIN_LOG"); envPath != "" {
-		path = envPath
-	} else {
-		base := os.Getenv("XDG_STATE_HOME")
-		if base == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return err
-			}
-			base = filepath.Join(home, ".local", "state")
-		}
-		dir := filepath.Join(base, "coffin", "logs")
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-		safe := strings.NewReplacer(" ", "_", "/", "_", ":", "_", ".", "_").Replace(c.AgentName)
-		path = filepath.Join(dir, fmt.Sprintf("%s_%s.log", safe, time.Now().Format("20060102_150405")))
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	c.logMu.Lock()
-	c.logFile = f
-	c.logMu.Unlock()
-	return nil
-}
-
-func (c *Client) logLine(prefix, body string) {
-	c.logMu.Lock()
-	defer c.logMu.Unlock()
-	if c.logFile == nil {
-		return
-	}
-	_, _ = fmt.Fprintf(c.logFile, "%s %s\n", prefix, strings.TrimSpace(body))
-}
-
 func (c *Client) emit(ev Event) {
 	select {
 	case c.Events <- ev:
@@ -273,8 +162,15 @@ func (c *Client) emit(ev Event) {
 }
 
 func (c *Client) handshake() {
+	timeout := c.HandshakeTimeout
+	if timeout <= 0 {
+		timeout = defaultHandshakeTimeout
+	}
+	hsCtx, hsCancel := context.WithTimeout(c.ctx, timeout)
+	defer hsCancel()
+
 	var initResp InitializeResponse
-	err := c.call(c.ctx, "initialize", InitializeParams{
+	err := c.call(hsCtx, "initialize", InitializeParams{
 		ProtocolVersion: ProtocolVersion,
 		ClientCapabilities: ClientCapabilities{
 			FS:       FileSystemCapability{ReadTextFile: true, WriteTextFile: true},
@@ -284,25 +180,35 @@ func (c *Client) handshake() {
 	}, &initResp)
 	if err != nil {
 		if !isStopped(c.stopCh) {
-			c.emit(Event{Kind: EventError, Err: fmt.Errorf("initialize failed: %w", err)})
+			msg := fmt.Errorf("initialize failed: %w", err)
+			if errors.Is(err, context.DeadlineExceeded) {
+				msg = fmt.Errorf("initialize timed out after %s — check that %s speaks ACP on stdio", timeout, c.AgentName)
+			}
+			c.emit(Event{Kind: EventError, Err: msg})
+			c.Stop()
 		}
 		return
 	}
 	c.Capabilities = initResp.AgentCapabilities
+	c.AuthMethods = initResp.AuthMethods
 
 	if c.SessionID == "" {
 		var resp NewSessionResponse
-		err = c.call(c.ctx, "session/new", NewSessionParams{
+		err = c.call(hsCtx, "session/new", NewSessionParams{
 			CWD:        c.ProjectRoot,
 			MCPServers: []McpServer{},
 		}, &resp)
 		if err != nil {
 			if !isStopped(c.stopCh) {
 				hint := ""
-				if strings.Contains(strings.ToLower(err.Error()), "auth") || strings.Contains(strings.ToLower(err.Error()), "login") {
+				lower := strings.ToLower(err.Error())
+				if strings.Contains(lower, "auth") || strings.Contains(lower, "login") {
 					hint = " (run the agent's login command first)"
+				} else if errors.Is(err, context.DeadlineExceeded) {
+					hint = fmt.Sprintf(" (timed out after %s)", timeout)
 				}
 				c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/new failed: %w%s", err, hint)})
+				c.Stop()
 			}
 			return
 		}
@@ -311,10 +217,11 @@ func (c *Client) handshake() {
 	} else {
 		if !c.Capabilities.LoadSession {
 			c.emit(Event{Kind: EventError, Err: fmt.Errorf("%s does not support resuming sessions", c.AgentName)})
+			c.Stop()
 			return
 		}
 		var resp LoadSessionResponse
-		err = c.call(c.ctx, "session/load", LoadSessionParams{
+		err = c.call(hsCtx, "session/load", LoadSessionParams{
 			CWD:        c.ProjectRoot,
 			MCPServers: []McpServer{},
 			SessionID:  c.SessionID,
@@ -322,6 +229,7 @@ func (c *Client) handshake() {
 		if err != nil {
 			if !isStopped(c.stopCh) {
 				c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/load failed: %w", err)})
+				c.Stop()
 			}
 			return
 		}
@@ -333,21 +241,15 @@ func (c *Client) handshake() {
 	c.emit(Event{Kind: EventReady, SessionID: c.SessionID})
 }
 
-func isStopped(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
-}
-
 func (c *Client) readLoop() {
 	defer func() {
 		c.failPending(errors.New("agent connection closed"))
 		var exitErr error
 		if c.cmd != nil {
 			waitErr := c.cmd.Wait()
+			if c.procDone != nil {
+				close(c.procDone)
+			}
 			if c.stderrDone != nil {
 				select {
 				case <-c.stderrDone:
@@ -364,8 +266,12 @@ func (c *Client) readLoop() {
 				}
 			}
 		}
-		// Emit exit before closing done; stopCh unblocks immediately if caller stopped us.
-		c.emit(Event{Kind: EventExit, Err: exitErr})
+		// Always attempt to deliver EventExit even if stopCh closed (e.g. handshake timeout),
+		// falling back non-blockingly only if the frontend stopped draining Events.
+		select {
+		case c.Events <- Event{Kind: EventExit, Err: exitErr}:
+		default:
+		}
 		c.doneOnce.Do(func() { close(c.done) })
 	}()
 
@@ -401,34 +307,6 @@ func (c *Client) readLoop() {
 	}
 }
 
-func lastLines(s string, n int) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	if len(lines) <= n {
-		return s
-	}
-	return strings.Join(lines[len(lines)-n:], "\n")
-}
-
-func readLineLimit(r *bufio.Reader, limit int) ([]byte, error) {
-	var buf []byte
-	for {
-		chunk, isPrefix, err := r.ReadLine()
-		if err != nil {
-			if len(buf) > 0 && errors.Is(err, io.EOF) {
-				return buf, nil
-			}
-			return nil, err
-		}
-		buf = append(buf, chunk...)
-		if len(buf) > limit {
-			return nil, errors.New("json-rpc line exceeds limit")
-		}
-		if !isPrefix {
-			return buf, nil
-		}
-	}
-}
-
 func normalizeID(raw json.RawMessage) string {
 	return string(bytes.TrimSpace(raw))
 }
@@ -449,8 +327,7 @@ func (c *Client) routeMessage(msg rpcMessage) {
 		c.handleIncoming(msg)
 		return
 	}
-	// Blocking RPC requests (permission prompts, fs/*, terminal/*) run concurrently
-	// so they never stall the reader loop.
+	// Blocking RPC requests run concurrently so they never stall the reader loop.
 	go c.handleIncoming(msg)
 }
 
@@ -556,7 +433,7 @@ func (c *Client) Stop() {
 
 	c.termMu.Lock()
 	for _, t := range c.terminals {
-		killProcessGroup(t.cmd)
+		killProcessGroup(t.cmd, t.done)
 	}
 	c.termMu.Unlock()
 
@@ -568,7 +445,7 @@ func (c *Client) Stop() {
 	c.writeMu.Unlock()
 
 	if c.cmd != nil {
-		killProcessGroup(c.cmd)
+		killProcessGroup(c.cmd, c.procDone)
 	}
 
 	c.logMu.Lock()
@@ -579,24 +456,14 @@ func (c *Client) Stop() {
 	c.logMu.Unlock()
 }
 
-func setProcessGroup(cmd *exec.Cmd) {
-	if runtime.GOOS != "windows" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+// Wait blocks until the client's reader loop finishes or ctx expires.
+func (c *Client) Wait(ctx context.Context) error {
+	select {
+	case <-c.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-}
-
-func killProcessGroup(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	if runtime.GOOS != "windows" {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		time.AfterFunc(1500*time.Millisecond, func() {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		})
-		return
-	}
-	_ = cmd.Process.Kill()
 }
 
 func (c *Client) reply(id json.RawMessage, result any, rpcErr *RPCError) {
@@ -754,83 +621,6 @@ func (c *Client) handleSessionUpdate(raw json.RawMessage) {
 	c.emit(ev)
 }
 
-// ParseSessionUpdate decodes a single ACP session/update payload into an Event.
-func ParseSessionUpdate(raw json.RawMessage) (Event, bool) {
-	var head struct {
-		SessionUpdate string `json:"sessionUpdate"`
-	}
-	if err := json.Unmarshal(raw, &head); err != nil {
-		return Event{}, false
-	}
-	switch head.SessionUpdate {
-	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk":
-		var u struct {
-			Content ContentBlock `json:"content"`
-		}
-		if err := json.Unmarshal(raw, &u); err != nil || u.Content.Text == "" {
-			return Event{}, false
-		}
-		kind := EventAgentChunk
-		switch head.SessionUpdate {
-		case "user_message_chunk":
-			kind = EventUserChunk
-		case "agent_thought_chunk":
-			kind = EventThoughtChunk
-		}
-		return Event{Kind: kind, Text: u.Content.Text}, true
-
-	case "tool_call", "tool_call_update":
-		var tc ToolCall
-		if err := json.Unmarshal(raw, &tc); err != nil || tc.ToolCallID == "" {
-			return Event{}, false
-		}
-		kind := EventToolCall
-		if head.SessionUpdate == "tool_call_update" {
-			kind = EventToolCallUpdate
-		}
-		return Event{Kind: kind, ToolCall: tc}, true
-
-	case "plan":
-		var u struct {
-			Entries []PlanEntry `json:"entries"`
-		}
-		if err := json.Unmarshal(raw, &u); err != nil {
-			return Event{}, false
-		}
-		return Event{Kind: EventPlan, Plan: u.Entries}, true
-
-	case "available_commands_update":
-		var u struct {
-			AvailableCommands []AvailableCommand `json:"availableCommands"`
-		}
-		if err := json.Unmarshal(raw, &u); err != nil {
-			return Event{}, false
-		}
-		return Event{Kind: EventCommands, Commands: u.AvailableCommands}, true
-
-	case "current_mode_update":
-		var u struct {
-			CurrentModeID string `json:"currentModeId"`
-		}
-		if err := json.Unmarshal(raw, &u); err != nil {
-			return Event{}, false
-		}
-		return Event{Kind: EventMode, ModeID: u.CurrentModeID}, true
-
-	case "usage_update":
-		var u struct {
-			Used int   `json:"used"`
-			Size int   `json:"size"`
-			Cost *Cost `json:"cost,omitempty"`
-		}
-		if err := json.Unmarshal(raw, &u); err != nil {
-			return Event{}, false
-		}
-		return Event{Kind: EventUsage, Used: u.Used, Size: u.Size, Cost: u.Cost}, true
-	}
-	return Event{}, false
-}
-
 func (c *Client) mergeToolCall(in ToolCall) ToolCall {
 	c.toolMu.Lock()
 	defer c.toolMu.Unlock()
@@ -861,191 +651,4 @@ func (c *Client) mergeToolCall(in ToolCall) ToolCall {
 	}
 	c.toolCalls[in.ToolCallID] = cur
 	return cur
-}
-
-func (c *Client) readTextFile(p FSReadParams) (string, error) {
-	resolved, err := ResolveWithinRoot(c.ProjectRoot, p.Path)
-	if err != nil {
-		return "", err
-	}
-	data, err := os.ReadFile(resolved)
-	if err != nil {
-		return "", err
-	}
-	text := string(data)
-	if p.Line != nil {
-		lines := strings.Split(text, "\n")
-		start := max(0, *p.Line-1)
-		if start >= len(lines) {
-			return "", nil
-		}
-		end := len(lines)
-		if p.Limit != nil && *p.Limit >= 0 && start+*p.Limit < end {
-			end = start + *p.Limit
-		}
-		text = strings.Join(lines[start:end], "\n")
-	}
-	return text, nil
-}
-
-func (c *Client) writeTextFile(p FSWriteParams) error {
-	resolved, err := ResolveWithinRoot(c.ProjectRoot, p.Path)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(resolved, []byte(p.Content), 0o644)
-}
-
-func (c *Client) terminalCreate(p TerminalCreateParams) (string, error) {
-	c.termMu.Lock()
-	c.termSeq++
-	id := fmt.Sprintf("terminal-%d", c.termSeq)
-	c.termMu.Unlock()
-
-	cwd := c.ProjectRoot
-	if p.CWD != "" {
-		resolved, err := ResolveWithinRoot(c.ProjectRoot, p.CWD)
-		if err != nil {
-			return "", err
-		}
-		cwd = resolved
-	}
-	limit := p.OutputByteLimit
-	if limit <= 0 {
-		limit = defaultTermMaxBuf
-	}
-	cmd := exec.CommandContext(c.ctx, p.Command, p.Args...)
-	cmd.Dir = cwd
-	setProcessGroup(cmd)
-	env := os.Environ()
-	for _, ev := range p.Env {
-		env = append(env, ev.Name+"="+ev.Value)
-	}
-	cmd.Env = env
-	buf := &cappedBuffer{limit: limit}
-	cmd.Stdout = buf
-	cmd.Stderr = buf
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
-
-	mt := &managedTerminal{id: id, cmd: cmd, buf: buf, done: make(chan struct{})}
-	c.termMu.Lock()
-	c.terminals[id] = mt
-	c.termMu.Unlock()
-
-	displayCmd := strings.TrimSpace(p.Command + " " + strings.Join(p.Args, " "))
-	c.emit(Event{Kind: EventTerminal, TermID: id, TermCmd: displayCmd})
-
-	go func() {
-		err := cmd.Wait()
-		code := 0
-		if err != nil {
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				code = ee.ExitCode()
-			} else {
-				code = -1
-			}
-		}
-		mt.mu.Lock()
-		mt.exitCode = &code
-		mt.mu.Unlock()
-		close(mt.done)
-		out, _ := buf.snapshot()
-		c.emit(Event{Kind: EventTerminal, TermID: id, TermCmd: displayCmd, TermOut: out, TermExit: &code})
-	}()
-
-	return id, nil
-}
-
-func (c *Client) getTerminal(id string) (*managedTerminal, error) {
-	c.termMu.Lock()
-	defer c.termMu.Unlock()
-	t, ok := c.terminals[id]
-	if !ok {
-		return nil, fmt.Errorf("unknown terminal %q", id)
-	}
-	return t, nil
-}
-
-func (c *Client) terminalOutput(id string) (TerminalOutputResponse, error) {
-	t, err := c.getTerminal(id)
-	if err != nil {
-		return TerminalOutputResponse{}, err
-	}
-	out, trunc := t.buf.snapshot()
-	resp := TerminalOutputResponse{Output: out, Truncated: trunc}
-	t.mu.Lock()
-	if t.exitCode != nil {
-		resp.ExitStatus = &TerminalExitStatus{ExitCode: t.exitCode, Signal: t.signal}
-	}
-	t.mu.Unlock()
-	return resp, nil
-}
-
-func (c *Client) terminalKill(id string) {
-	t, err := c.getTerminal(id)
-	if err != nil {
-		return
-	}
-	killProcessGroup(t.cmd)
-}
-
-func (c *Client) terminalWait(id string) (TerminalExitStatus, error) {
-	t, err := c.getTerminal(id)
-	if err != nil {
-		return TerminalExitStatus{}, err
-	}
-	select {
-	case <-t.done:
-	case <-c.stopCh:
-		return TerminalExitStatus{}, errors.New("agent stopped")
-	case <-c.ctx.Done():
-		return TerminalExitStatus{}, c.ctx.Err()
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return TerminalExitStatus{ExitCode: t.exitCode, Signal: t.signal}, nil
-}
-
-func (c *Client) terminalRelease(id string) {
-	c.terminalKill(id)
-	c.termMu.Lock()
-	delete(c.terminals, id)
-	c.termMu.Unlock()
-}
-
-// ReplayLog replays `[agent] {...}` session/update lines from a Toad or Coffin
-// ACP wire log file, invoking fn for every decoded event.
-func ReplayLog(path string, fn func(Event)) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), maxLineBytes)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "[agent] ") {
-			continue
-		}
-		var msg rpcMessage
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "[agent] ")), &msg); err != nil {
-			continue
-		}
-		if msg.Method == "session/update" {
-			var p SessionUpdateParams
-			if json.Unmarshal(msg.Params, &p) == nil {
-				if ev, ok := ParseSessionUpdate(p.Update); ok {
-					fn(ev)
-				}
-			}
-		}
-	}
-	return sc.Err()
 }

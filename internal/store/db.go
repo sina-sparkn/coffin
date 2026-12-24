@@ -3,7 +3,9 @@ package store
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Session matches Toad's SQLite sessions table schema.
+// Session represents a persisted ACP session row.
 type Session struct {
 	ID             int64
 	Agent          string
@@ -24,6 +26,7 @@ type Session struct {
 	PromptCount    int
 	CWD            string
 	Command        string
+	Archived       bool
 	CreatedAt      string
 	LastUsed       string
 }
@@ -56,7 +59,7 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Single connection prevents WAL/header races across concurrent sessions (from Crush).
+	// Single connection prevents WAL/header races across concurrent sessions.
 	conn.SetMaxOpenConns(1)
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
@@ -86,7 +89,33 @@ CREATE TABLE IF NOT EXISTS sessions (
 		_ = conn.Close()
 		return nil, err
 	}
+	// Forward-compatible migration for archived column.
+	_ = migrateSessions(conn)
 	return &DB{conn: conn}, nil
+}
+
+func migrateSessions(conn *sql.DB) error {
+	rows, err := conn.Query(`PRAGMA table_info(sessions)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasArchived := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "archived" {
+			hasArchived = true
+		}
+	}
+	if !hasArchived {
+		_, err = conn.Exec(`ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`)
+		return err
+	}
+	return nil
 }
 
 func (d *DB) Close() error {
@@ -94,6 +123,14 @@ func (d *DB) Close() error {
 		return nil
 	}
 	return d.conn.Close()
+}
+
+// Ping checks database connectivity for diagnostics.
+func (d *DB) Ping() error {
+	if d == nil || d.conn == nil {
+		return sql.ErrConnDone
+	}
+	return d.conn.Ping()
 }
 
 type sessionMeta struct {
@@ -105,8 +142,8 @@ func (d *DB) CreateSession(title, agent, identity, agentSessionID, cwd, command 
 	now := time.Now().UTC().Format(time.RFC3339)
 	meta, _ := json.Marshal(sessionMeta{CWD: cwd, Command: command})
 	res, err := d.conn.Exec(
-		`INSERT INTO sessions (agent, agent_identity, agent_session_id, title, protocol, meta_json, created_at, last_used)
-		 VALUES (?, ?, ?, ?, 'acp', ?, ?, ?)`,
+		`INSERT INTO sessions (agent, agent_identity, agent_session_id, title, protocol, meta_json, archived, created_at, last_used)
+		 VALUES (?, ?, ?, ?, 'acp', ?, 0, ?, ?)`,
 		agent, identity, agentSessionID, title, string(meta), now, now,
 	)
 	if err != nil {
@@ -130,14 +167,47 @@ func (d *DB) RenameSession(id int64, title string) error {
 	return err
 }
 
+func (d *DB) ArchiveSession(id int64, archived bool) error {
+	flag := 0
+	if archived {
+		flag = 1
+	}
+	_, err := d.conn.Exec(`UPDATE sessions SET archived = ? WHERE id = ?`, flag, id)
+	return err
+}
+
+func (d *DB) DeleteSession(id int64) error {
+	_, err := d.conn.Exec(`DELETE FROM sessions WHERE id = ?`, id)
+	return err
+}
+
 func (d *DB) ListSessions(limit int) ([]Session, error) {
+	return d.SearchSessions("", false, limit)
+}
+
+func (d *DB) SearchSessions(query string, includeArchived bool, limit int) ([]Session, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := d.conn.Query(
-		`SELECT id, agent, agent_identity, agent_session_id, title, protocol, prompt_count, meta_json, created_at, last_used
-		 FROM sessions ORDER BY last_used DESC LIMIT ?`, limit,
-	)
+	var conds []string
+	var args []any
+	if !includeArchived {
+		conds = append(conds, "archived = 0")
+	}
+	q := strings.TrimSpace(query)
+	if q != "" {
+		like := "%" + strings.ToLower(q) + "%"
+		conds = append(conds, "(LOWER(title) LIKE ? OR LOWER(agent) LIKE ? OR LOWER(meta_json) LIKE ?)")
+		args = append(args, like, like, like)
+	}
+	sqlStr := `SELECT id, agent, agent_identity, agent_session_id, title, protocol, prompt_count, meta_json, archived, created_at, last_used FROM sessions`
+	if len(conds) > 0 {
+		sqlStr += " WHERE " + strings.Join(conds, " AND ")
+	}
+	sqlStr += " ORDER BY last_used DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := d.conn.Query(sqlStr, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,16 +216,36 @@ func (d *DB) ListSessions(limit int) ([]Session, error) {
 	for rows.Next() {
 		var s Session
 		var metaJSON string
-		if err := rows.Scan(&s.ID, &s.Agent, &s.AgentIdentity, &s.AgentSessionID, &s.Title, &s.Protocol, &s.PromptCount, &metaJSON, &s.CreatedAt, &s.LastUsed); err != nil {
+		var archived int
+		if err := rows.Scan(&s.ID, &s.Agent, &s.AgentIdentity, &s.AgentSessionID, &s.Title, &s.Protocol, &s.PromptCount, &metaJSON, &archived, &s.CreatedAt, &s.LastUsed); err != nil {
 			return nil, err
 		}
 		var m sessionMeta
 		_ = json.Unmarshal([]byte(metaJSON), &m)
 		s.CWD = m.CWD
 		s.Command = m.Command
+		s.Archived = archived != 0
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+// LatestSession returns the most recently used non-archived session, optionally
+// preferring one matching cwd.
+func (d *DB) LatestSession(cwd string) (*Session, error) {
+	list, err := d.SearchSessions("", false, 20)
+	if err != nil || len(list) == 0 {
+		return nil, err
+	}
+	if cwd != "" {
+		clean := filepath.Clean(cwd)
+		for i := range list {
+			if filepath.Clean(list[i].CWD) == clean {
+				return &list[i], nil
+			}
+		}
+	}
+	return &list[0], nil
 }
 
 // History persists prompt/shell entries per project as JSONL.
@@ -164,11 +254,28 @@ type History struct {
 	items []string
 }
 
+func historyDirName(projectRoot string) (hashed, legacy string) {
+	clean := filepath.Clean(projectRoot)
+	legacy = strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(clean)
+	sum := sha256.Sum256([]byte(clean))
+	hashed = legacy + "-" + hex.EncodeToString(sum[:4])
+	return hashed, legacy
+}
+
 func LoadHistory(projectRoot, kind string) *History {
-	safe := strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(filepath.Clean(projectRoot))
-	dir := filepath.Join(StateDir(), "history", safe)
-	h := &History{path: filepath.Join(dir, kind+".jsonl")}
-	f, err := os.Open(h.path)
+	hashed, legacy := historyDirName(projectRoot)
+	base := filepath.Join(StateDir(), "history")
+	path := filepath.Join(base, hashed, kind+".jsonl")
+	readPath := path
+	if _, err := os.Stat(readPath); err != nil {
+		// Fall back read-only to legacy unhashed path if present.
+		alt := filepath.Join(base, legacy, kind+".jsonl")
+		if _, err2 := os.Stat(alt); err2 == nil {
+			readPath = alt
+		}
+	}
+	h := &History{path: path}
+	f, err := os.Open(readPath)
 	if err != nil {
 		return h
 	}

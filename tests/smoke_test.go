@@ -71,6 +71,18 @@ func TestCLISmoke(t *testing.T) {
 		}
 	})
 
+	t.Run("doctor", func(t *testing.T) {
+		out, err := runCmd(t, bin, stateEnv, "doctor")
+		if err != nil {
+			t.Fatalf("coffin doctor failed: %v\n%s", err, out)
+		}
+		for _, want := range []string{"COFFIN", "Doctor", "ACP protocol", "database:", "agents:"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
 	t.Run("unknown_agent_fails", func(t *testing.T) {
 		out, err := runCmd(t, bin, stateEnv, "--agent", "definitely-not-an-agent")
 		if err == nil {
