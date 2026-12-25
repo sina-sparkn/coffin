@@ -185,6 +185,11 @@ func (c *Client) writeTextFile(p FSWriteParams) error {
 		return err
 	}
 	cleanup = false
+	// Clear all session-scoped terminal approvals whenever the agent modifies a file
+	// so previously approved commands cannot run against changed project state.
+	c.termPolicyMu.Lock()
+	c.termSessionAllowed = nil
+	c.termPolicyMu.Unlock()
 	c.emit(Event{
 		Kind: EventFileWrite,
 		FileWrite: &FileWriteSnapshot{

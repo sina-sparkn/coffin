@@ -56,10 +56,19 @@ func (m Model) launchSession(a agents.Agent, resumeID string, sessionPK int64, t
 		}
 	}
 	if m.db != nil && sessionPK > 0 {
-		if msgs, err := m.db.LoadMessages(sessionPK, 500); err == nil {
+		if msgs, err := m.db.LoadMessages(sessionPK, 2000); err == nil && len(msgs) > 0 {
+			s.hasLocalTranscript = true
 			for _, msg := range msgs {
 				b := blockFromStoredMessage(msg)
-				s.appendBlock(b)
+				if msg.BlockID > 0 {
+					b.id = msg.BlockID
+					if msg.BlockID > s.nextBlockID {
+						s.nextBlockID = msg.BlockID
+					}
+					s.blocks = append(s.blocks, b)
+				} else {
+					s.appendBlock(b)
+				}
 				if b.kind == blockTool && b.toolCall.ToolCallID != "" {
 					s.toolIndex[b.toolCall.ToolCallID] = b.id
 				}
@@ -115,7 +124,9 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		s.busySince = time.Time{}
 		m.resizeViewports()
 		readyMsg := fmt.Sprintf("Ready • session %s", ev.SessionID)
-		if s.client != nil && s.client.ResumedVia() == "resume" {
+		if s.client != nil && s.client.ResumedVia() == "load" && s.replayCleared {
+			readyMsg += " (loaded full history from agent)"
+		} else if s.client != nil && s.client.ResumedVia() == "resume" {
 			hasLocal := false
 			for _, blk := range s.blocks {
 				if blk.kind != blockSystem {
@@ -160,13 +171,34 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		}
 
 	case acp.EventUserChunk:
+		replaying := s.state == stateConnecting
+		if replaying && s.hasLocalTranscript && !s.replayCleared {
+			s.clearBlocks()
+			s.replayCleared = true
+		} else {
+			m.flushActiveStreamingBlock(s)
+		}
 		s.streaming = false
 		s.thinking = false
 		blk := s.appendBlock(&block{kind: blockUser, text: ev.Text})
-		m.persistBlock(s, blk)
+		if !replaying {
+			m.persistBlock(s, blk)
+		}
 
 	case acp.EventThoughtChunk:
-		s.streaming = false
+		replaying := s.state == stateConnecting
+		if replaying && s.hasLocalTranscript && !s.replayCleared {
+			s.clearBlocks()
+			s.replayCleared = true
+			s.streaming = false
+			s.thinking = false
+		}
+		if s.streaming {
+			if !replaying {
+				m.flushActiveStreamingBlock(s)
+			}
+			s.streaming = false
+		}
 		if s.thinking && len(s.blocks) > 0 && s.blocks[len(s.blocks)-1].kind == blockThought {
 			s.blocks[len(s.blocks)-1].text += ev.Text
 		} else {
@@ -175,7 +207,19 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		}
 
 	case acp.EventAgentChunk:
-		s.thinking = false
+		replaying := s.state == stateConnecting
+		if replaying && s.hasLocalTranscript && !s.replayCleared {
+			s.clearBlocks()
+			s.replayCleared = true
+			s.streaming = false
+			s.thinking = false
+		}
+		if s.thinking {
+			if !replaying {
+				m.flushActiveStreamingBlock(s)
+			}
+			s.thinking = false
+		}
 		if s != m.activeSession() {
 			s.unread = true
 		}
@@ -187,18 +231,29 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		}
 
 	case acp.EventToolCall, acp.EventToolCallUpdate:
+		replaying := s.state == stateConnecting
+		if replaying && s.hasLocalTranscript && !s.replayCleared {
+			s.clearBlocks()
+			s.replayCleared = true
+		} else if !replaying {
+			m.flushActiveStreamingBlock(s)
+		}
 		s.streaming = false
 		s.thinking = false
 		if bid, ok := s.toolIndex[ev.ToolCall.ToolCallID]; ok {
 			if existing := s.findBlockByID(bid); existing != nil {
 				existing.toolCall = ev.ToolCall
-				m.persistBlock(s, existing)
+				if !replaying {
+					m.persistBlock(s, existing)
+				}
 				break
 			}
 		}
 		blk := s.appendBlock(&block{kind: blockTool, toolCall: ev.ToolCall})
 		s.toolIndex[ev.ToolCall.ToolCallID] = blk.id
-		m.persistBlock(s, blk)
+		if !replaying {
+			m.persistBlock(s, blk)
+		}
 
 	case acp.EventPlan:
 		s.plan = ev.Plan
@@ -272,6 +327,9 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		}
 
 	case acp.EventExit:
+		m.flushActiveStreamingBlock(s)
+		s.streaming = false
+		s.thinking = false
 		s.state = stateExited
 		s.busySince = time.Time{}
 		if s.turnCancel != nil {
@@ -305,17 +363,31 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 	return m, tea.Batch(extraCmds...)
 }
 
+// flushActiveStreamingBlock persists the in-progress assistant or thought block
+// before transitioning away from streaming/thinking or exiting.
+func (m *Model) flushActiveStreamingBlock(s *session) {
+	if s == nil || (!s.streaming && !s.thinking) || len(s.blocks) == 0 {
+		return
+	}
+	last := s.blocks[len(s.blocks)-1]
+	if last.kind == blockAgent || last.kind == blockThought {
+		m.persistBlock(s, last)
+	}
+}
+
 func (m Model) handlePromptDone(msg promptDoneMsg) (tea.Model, tea.Cmd) {
 	s := m.findSession(msg.sessionID)
 	if s == nil {
 		return m, nil
 	}
-	// Persist the final assistant/thought blocks from this turn.
-	if len(s.blocks) > 0 {
-		for i := len(s.blocks) - 1; i >= 0 && i >= len(s.blocks)-4; i-- {
-			if s.blocks[i].kind == blockAgent || s.blocks[i].kind == blockThought {
-				m.persistBlock(s, s.blocks[i])
-			}
+	// Persist every assistant and thought block from this turn (even when many
+	// tool calls occurred between them).
+	for i := len(s.blocks) - 1; i >= 0; i-- {
+		if s.blocks[i].kind == blockUser {
+			break
+		}
+		if s.blocks[i].kind == blockAgent || s.blocks[i].kind == blockThought {
+			m.persistBlock(s, s.blocks[i])
 		}
 	}
 	s.streaming = false
@@ -410,6 +482,7 @@ func (m Model) closeActiveSession() (tea.Model, tea.Cmd) {
 	if s == nil {
 		return m, nil
 	}
+	m.flushActiveStreamingBlock(s)
 	if s.turnCancel != nil {
 		s.turnCancel()
 	}
@@ -456,6 +529,7 @@ func (m *Model) stopAll() {
 	m.permQueue = nil
 	var clients []*acp.Client
 	for _, s := range m.sessions {
+		m.flushActiveStreamingBlock(s)
 		if s.turnCancel != nil {
 			s.turnCancel()
 		}

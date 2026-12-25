@@ -127,7 +127,7 @@ func TestPhase1CapabilitiesAndCommandsOrderings(t *testing.T) {
 		}
 	})
 
-	t.Run("session/list pagination and session/resume", func(t *testing.T) {
+	t.Run("session/list pagination and prefers session/load over session/resume", func(t *testing.T) {
 		c2aR, c2aW := io.Pipe()
 		a2cR, a2cW := io.Pipe()
 		defer c2aR.Close()
@@ -143,7 +143,7 @@ func TestPhase1CapabilitiesAndCommandsOrderings(t *testing.T) {
 		}
 		defer c.Stop()
 
-		var sawResume bool
+		var sawLoad bool
 		go func() {
 			sc := bufio.NewScanner(c2aR)
 			for sc.Scan() {
@@ -152,11 +152,11 @@ func TestPhase1CapabilitiesAndCommandsOrderings(t *testing.T) {
 				switch req.Method {
 				case "initialize":
 					_, _ = io.WriteString(a2cW, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"load":{}}}}}`+"\n")
-				case "session/resume":
-					sawResume = true
-					_, _ = io.WriteString(a2cW, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"sessionId":"resume-123"}}`+"\n")
 				case "session/load":
-					_, _ = io.WriteString(a2cW, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"error":{"code":-32000,"message":"should prefer session/resume"}}`+"\n")
+					sawLoad = true
+					_, _ = io.WriteString(a2cW, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{}}`+"\n")
+				case "session/resume":
+					_, _ = io.WriteString(a2cW, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"error":{"code":-32000,"message":"should prefer session/load to replay history"}}`+"\n")
 				case "session/list":
 					var p ListSessionsParams
 					_ = json.Unmarshal(req.Params, &p)
@@ -184,8 +184,11 @@ func TestPhase1CapabilitiesAndCommandsOrderings(t *testing.T) {
 			}
 		}
 	ready:
-		if !sawResume {
-			t.Fatal("expected session/resume to be called when advertised")
+		if !sawLoad {
+			t.Fatal("expected session/load to be preferred over session/resume when both are advertised")
+		}
+		if got := c.ResumedVia(); got != "load" {
+			t.Fatalf("expected ResumedVia=load, got %q", got)
 		}
 		list, err := c.ListAllSessions(context.Background(), root, 10)
 		if err != nil {
@@ -193,6 +196,57 @@ func TestPhase1CapabilitiesAndCommandsOrderings(t *testing.T) {
 		}
 		if len(list) != 2 || list[0].SessionID != "a" || list[1].SessionID != "b" {
 			t.Fatalf("expected 2 paginated sessions, got %+v", list)
+		}
+	})
+
+	t.Run("falls back to session/resume when load is not advertised", func(t *testing.T) {
+		c2aR, c2aW := io.Pipe()
+		a2cR, a2cW := io.Pipe()
+		defer c2aR.Close()
+		defer c2aW.Close()
+		defer a2cR.Close()
+		defer a2cW.Close()
+
+		c := NewPipeClient(t.TempDir(), "fake", a2cR, c2aW)
+		c.SessionID = "resume-only-1"
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer c.Stop()
+
+		var sawResume bool
+		go func() {
+			sc := bufio.NewScanner(c2aR)
+			for sc.Scan() {
+				var req rpcMessage
+				_ = json.Unmarshal(sc.Bytes(), &req)
+				switch req.Method {
+				case "initialize":
+					_, _ = io.WriteString(a2cW, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}`+"\n")
+				case "session/resume":
+					sawResume = true
+					_, _ = io.WriteString(a2cW, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"sessionId":"resume-only-1"}}`+"\n")
+				}
+			}
+		}()
+
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-c.Events:
+				if ev.Kind == EventReady {
+					goto resumeReady
+				}
+				if ev.Kind == EventError {
+					t.Fatalf("unexpected error: %v", ev.Err)
+				}
+			case <-deadline:
+				t.Fatal("timeout waiting for EventReady")
+			}
+		}
+	resumeReady:
+		if !sawResume || c.ResumedVia() != "resume" {
+			t.Fatalf("expected session/resume fallback, sawResume=%v via=%q", sawResume, c.ResumedVia())
 		}
 	})
 }

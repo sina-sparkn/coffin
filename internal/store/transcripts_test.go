@@ -43,3 +43,31 @@ func TestSavedTranscriptsAndSearch(t *testing.T) {
 		t.Fatalf("unexpected transcript search hits: %+v", hits)
 	}
 }
+
+func TestLoadMessagesReturnsLatestInChronologicalOrder(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "latest.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	sid, err := db.CreateSession("Long Chat", "Antigravity", "antigravity", "s-long", "/repo", "agy acp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 10; i++ {
+		if err := db.SaveMessage(sid, uint64(i), "agent", string(rune('a'+i-1)), "{}"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	msgs, err := db.LoadMessages(sid, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(msgs))
+	}
+	if msgs[0].Content != "h" || msgs[1].Content != "i" || msgs[2].Content != "j" {
+		t.Fatalf("expected latest 3 messages [h i j] in ascending order, got %q %q %q", msgs[0].Content, msgs[1].Content, msgs[2].Content)
+	}
+}

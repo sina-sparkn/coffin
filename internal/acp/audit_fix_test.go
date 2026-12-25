@@ -607,6 +607,67 @@ func TestSessionApprovalInvalidatedWhenScriptChanges(t *testing.T) {
 	}
 }
 
+// When the agent writes any file, all "allow for session" terminal approvals must be cleared.
+func TestFileWriteClearsTerminalSessionApprovals(t *testing.T) {
+	root := t.TempDir()
+	c, replies, cleanup := startPipeHarness(t, root)
+	defer cleanup()
+
+	sendCreate := func(id int, cmd string, args ...string) {
+		params, _ := json.Marshal(TerminalCreateParams{Command: cmd, Args: args, CWD: root})
+		rawID, _ := json.Marshal(id)
+		go c.handleIncoming(rpcMessage{JSONRPC: "2.0", ID: rawID, Method: "terminal/create", Params: params})
+	}
+
+	// Approve two distinct commands for the session.
+	sendCreate(1, "echo", "one")
+	ev := waitPermEvent(t, c, "approve echo one")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_session"}
+	if r := waitRPCReply(t, c, replies, "reply echo one"); r.Error != nil {
+		t.Fatalf("echo one failed: %v", r.Error)
+	}
+
+	sendCreate(2, "echo", "two")
+	ev = waitPermEvent(t, c, "approve echo two")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_session"}
+	if r := waitRPCReply(t, c, replies, "reply echo two"); r.Error != nil {
+		t.Fatalf("echo two failed: %v", r.Error)
+	}
+
+	// Both skip prompts before any file write.
+	sendCreate(3, "echo", "one")
+	if r := waitRPCReply(t, c, replies, "repeat echo one"); r.Error != nil {
+		t.Fatalf("repeat echo one failed: %v", r.Error)
+	}
+	sendCreate(4, "echo", "two")
+	if r := waitRPCReply(t, c, replies, "repeat echo two"); r.Error != nil {
+		t.Fatalf("repeat echo two failed: %v", r.Error)
+	}
+
+	// Agent writes an unrelated file.
+	writeParams, _ := json.Marshal(FSWriteParams{Path: "notes.txt", Content: "updated\n"})
+	rawID, _ := json.Marshal(5)
+	go c.handleIncoming(rpcMessage{JSONRPC: "2.0", ID: rawID, Method: "fs/write_text_file", Params: writeParams})
+	if r := waitRPCReply(t, c, replies, "fs/write_text_file"); r.Error != nil {
+		t.Fatalf("write failed: %v", r.Error)
+	}
+
+	// Both previously approved commands MUST prompt again.
+	sendCreate(6, "echo", "one")
+	ev = waitPermEvent(t, c, "echo one after write")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "reject_once"}
+	if r := waitRPCReply(t, c, replies, "reject echo one after write"); r.Error == nil {
+		t.Fatal("expected echo one to require re-approval after file write")
+	}
+
+	sendCreate(7, "echo", "two")
+	ev = waitPermEvent(t, c, "echo two after write")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "reject_once"}
+	if r := waitRPCReply(t, c, replies, "reject echo two after write"); r.Error == nil {
+		t.Fatal("expected echo two to require re-approval after file write")
+	}
+}
+
 // Audit #12: concurrent config option updates and mode/model/thought mutations are race-free.
 func TestConcurrentConfigUpdatesRaceFree(t *testing.T) {
 	c := NewClient(t.TempDir(), "race-test", "", "")

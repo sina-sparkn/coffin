@@ -72,14 +72,19 @@ func (d *DB) SaveMessage(sessionID int64, blockID uint64, role, content, metaJSO
 	return err
 }
 
-// LoadMessages returns saved conversation messages for sessionID in chronological order.
+// LoadMessages returns the most recent limit conversation messages for sessionID
+// in chronological order.
 func (d *DB) LoadMessages(sessionID int64, limit int) ([]Message, error) {
 	if limit <= 0 {
-		limit = 500
+		limit = 2000
 	}
 	rows, err := d.conn.Query(
 		`SELECT id, session_id, block_id, role, content, meta_json, created_at
-		 FROM messages WHERE session_id = ? ORDER BY id ASC LIMIT ?`,
+		 FROM (
+		   SELECT id, session_id, block_id, role, content, meta_json, created_at
+		   FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?
+		 )
+		 ORDER BY id ASC`,
 		sessionID, limit,
 	)
 	if err != nil {

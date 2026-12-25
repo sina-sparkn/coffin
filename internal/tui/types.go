@@ -110,6 +110,8 @@ type session struct {
 	unread              bool
 	streaming           bool
 	thinking            bool
+	hasLocalTranscript  bool
+	replayCleared       bool
 	busySince           time.Time
 	turnCancel          context.CancelFunc
 	shellCancel         context.CancelFunc

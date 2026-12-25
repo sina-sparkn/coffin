@@ -257,6 +257,28 @@ func (c *Client) handshake() {
 		configOpts = resp.ConfigOptions
 		tierName = extractAntigravityTier(resp.Meta)
 		setupCommands = resp.AvailableCommands
+	} else if caps.CanLoadSession() {
+		var resp LoadSessionResponse
+		err = c.call(hsCtx, "session/load", LoadSessionParams{
+			CWD:        c.ProjectRoot,
+			MCPServers: []McpServer{},
+			SessionID:  c.SessionID,
+		}, &resp)
+		if err != nil {
+			if !isStopped(c.stopCh) {
+				c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/load failed: %w", err)})
+				c.Stop()
+			}
+			return
+		}
+		c.cmdMu.Lock()
+		c.resumedVia = "load"
+		c.cmdMu.Unlock()
+		modes = resp.Modes
+		models = resp.Models
+		configOpts = resp.ConfigOptions
+		tierName = extractAntigravityTier(resp.Meta)
+		setupCommands = resp.AvailableCommands
 	} else if caps.CanResumeSession() {
 		var resp ResumeSessionResponse
 		err = c.call(hsCtx, "session/resume", ResumeSessionParams{
@@ -283,32 +305,9 @@ func (c *Client) handshake() {
 		tierName = extractAntigravityTier(resp.Meta)
 		setupCommands = resp.AvailableCommands
 	} else {
-		if !caps.CanLoadSession() {
-			c.emit(Event{Kind: EventError, Err: fmt.Errorf("%s does not support resuming sessions", c.AgentName)})
-			c.Stop()
-			return
-		}
-		var resp LoadSessionResponse
-		err = c.call(hsCtx, "session/load", LoadSessionParams{
-			CWD:        c.ProjectRoot,
-			MCPServers: []McpServer{},
-			SessionID:  c.SessionID,
-		}, &resp)
-		if err != nil {
-			if !isStopped(c.stopCh) {
-				c.emit(Event{Kind: EventError, Err: fmt.Errorf("session/load failed: %w", err)})
-				c.Stop()
-			}
-			return
-		}
-		c.cmdMu.Lock()
-		c.resumedVia = "load"
-		c.cmdMu.Unlock()
-		modes = resp.Modes
-		models = resp.Models
-		configOpts = resp.ConfigOptions
-		tierName = extractAntigravityTier(resp.Meta)
-		setupCommands = resp.AvailableCommands
+		c.emit(Event{Kind: EventError, Err: fmt.Errorf("%s does not support resuming sessions", c.AgentName)})
+		c.Stop()
+		return
 	}
 	c.stateMu.Lock()
 	c.Modes = modes
