@@ -77,21 +77,44 @@ func (c *Client) readTextFile(p FSReadParams) (string, error) {
 	return text, nil
 }
 
+// realProjectRoot returns the absolute, symlink-resolved path for root.
+func realProjectRoot(root string) string {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return filepath.Clean(root)
+	}
+	if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		return realRoot
+	}
+	return filepath.Clean(absRoot)
+}
+
 // isSensitiveWritePath reports whether rel targets VCS hooks, CI workflows,
 // or Coffin configuration files that can execute code or weaken safeguards.
+// rel must already be symlink-resolved relative to the resolved project root.
 func isSensitiveWritePath(rel string) (bool, string) {
 	norm := strings.ToLower(filepath.ToSlash(filepath.Clean(rel)))
 	norm = strings.TrimPrefix(norm, "./")
+	segs := strings.Split(norm, "/")
+	for _, seg := range segs {
+		switch seg {
+		case ".git":
+			return true, "writes inside .git/ (can install executable hooks or alter repository config)"
+		case ".githooks":
+			return true, "writes inside .githooks/ (executable git hooks)"
+		case ".github":
+			return true, "writes inside .github/ (workflows, actions, or repository automation)"
+		case ".husky":
+			return true, "writes inside .husky/ (executable git hooks)"
+		case ".circleci":
+			return true, "writes CI pipeline configuration"
+		}
+	}
+	base := segs[len(segs)-1]
 	switch {
-	case norm == ".git" || strings.HasPrefix(norm, ".git/"):
-		return true, "writes inside .git/ (can install executable hooks or alter repository config)"
-	case norm == ".githooks" || strings.HasPrefix(norm, ".githooks/"):
-		return true, "writes inside .githooks/ (executable git hooks)"
-	case strings.HasPrefix(norm, ".github/workflows/") || strings.HasPrefix(norm, ".github/actions/"):
-		return true, "writes CI workflow/action definition"
-	case norm == ".gitlab-ci.yml" || norm == ".gitlab-ci.yaml" || strings.HasPrefix(norm, ".circleci/"):
+	case base == ".gitlab-ci.yml" || base == ".gitlab-ci.yaml":
 		return true, "writes CI pipeline configuration"
-	case strings.Contains(norm, ".config/coffin") || strings.HasSuffix(norm, "coffin/config.json") || norm == ".coffin.json":
+	case strings.Contains(norm, ".config/coffin") || strings.HasSuffix(norm, "coffin/config.json") || base == ".coffin.json":
 		return true, "writes Coffin configuration"
 	}
 	return false, ""
@@ -130,7 +153,7 @@ func (c *Client) writeTextFile(p FSWriteParams) error {
 		hasSnapshot = false
 	}
 	rel := p.Path
-	if r, rerr := filepath.Rel(c.ProjectRoot, resolved); rerr == nil {
+	if r, rerr := filepath.Rel(realProjectRoot(c.ProjectRoot), resolved); rerr == nil {
 		rel = r
 	}
 	if c.OnBeforeWrite != nil && hasSnapshot {

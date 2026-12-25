@@ -352,8 +352,9 @@ func TestKillProcessGroupReapsBackgroundChildAfterParentExit(t *testing.T) {
 	}
 }
 
-// Audit #9: terminal_policy "session" allows non-danger but prompts on DangerHigh;
-// "always" allows DangerHigh without prompting.
+// Audit #9 + follow-up #1: terminal_policy "session" must NOT auto-approve
+// commands based on a blocklist; it only skips prompts for commands the user
+// already approved in this session. "always" allows unconditionally.
 func TestTerminalPolicySessionVsAlways(t *testing.T) {
 	root := t.TempDir()
 	c, replies, cleanup := startPipeHarness(t, root)
@@ -366,14 +367,28 @@ func TestTerminalPolicySessionVsAlways(t *testing.T) {
 	}
 
 	c.SetTerminalPolicy("session")
-	// Non-danger command runs automatically.
+	// Unapproved non-danger command MUST prompt under session policy.
 	send(1, "echo", "hello")
-	if r := waitRPCReply(t, c, replies, "session echo"); r.Error != nil {
-		t.Fatalf("expected non-danger allowed under session policy, got %v", r.Error)
+	ev := waitPermEvent(t, c, "session unapproved echo")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_session"}
+	if r := waitRPCReply(t, c, replies, "session echo approved"); r.Error != nil {
+		t.Fatalf("expected approved echo to succeed, got %v", r.Error)
+	}
+	// Repeating the user-approved command skips the prompt.
+	send(2, "echo", "hello")
+	if r := waitRPCReply(t, c, replies, "session echo repeat"); r.Error != nil {
+		t.Fatalf("expected repeated approved echo to succeed, got %v", r.Error)
+	}
+	// Different unapproved non-danger command MUST still prompt.
+	send(3, "echo", "world")
+	ev = waitPermEvent(t, c, "session unapproved echo world")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "reject_once"}
+	if r := waitRPCReply(t, c, replies, "session echo world reject"); r.Error == nil {
+		t.Fatal("expected unapproved echo world to be rejectable under session policy")
 	}
 	// High-danger command still prompts.
-	send(2, "rm", "-rf", filepath.Join(root, "nope"))
-	ev := waitPermEvent(t, c, "session high danger")
+	send(4, "rm", "-rf", filepath.Join(root, "nope"))
+	ev = waitPermEvent(t, c, "session high danger")
 	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "reject_once"}
 	if r := waitRPCReply(t, c, replies, "session rm reject"); r.Error == nil {
 		t.Fatal("expected high-danger command to be rejectable under session policy")
@@ -383,9 +398,161 @@ func TestTerminalPolicySessionVsAlways(t *testing.T) {
 	empty := filepath.Join(root, "empty")
 	_ = os.MkdirAll(empty, 0o755)
 	c.SetTerminalPolicy("always")
-	send(3, "find", empty, "-name", "*.nevermatch", "-delete")
+	send(5, "find", empty, "-name", "*.nevermatch", "-delete")
 	if r := waitRPCReply(t, c, replies, "always find -delete"); r.Error != nil {
 		t.Fatalf("expected always policy to allow without prompting, got %v", r.Error)
+	}
+}
+
+// Follow-up #2: fingerprint only the script being executed, not redirect targets or data args.
+func TestSessionApprovalIgnoresRedirectAndDataArgs(t *testing.T) {
+	root := t.TempDir()
+	c, replies, cleanup := startPipeHarness(t, root)
+	defer cleanup()
+
+	sendSh := func(id int, script string) {
+		params, _ := json.Marshal(TerminalCreateParams{
+			Command: "sh",
+			Args:    []string{"-c", script},
+			CWD:     root,
+		})
+		rawID, _ := json.Marshal(id)
+		go c.handleIncoming(rpcMessage{JSONRPC: "2.0", ID: rawID, Method: "terminal/create", Params: params})
+	}
+
+	// 1. "echo ok > marker" approved once must not prompt again after creating or modifying marker.
+	sendSh(1, "echo ok > marker")
+	ev := waitPermEvent(t, c, "echo ok > marker first")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_session"}
+	if r := waitRPCReply(t, c, replies, "echo ok > marker reply 1"); r.Error != nil {
+		t.Fatalf("reply 1 failed: %v", r.Error)
+	}
+	sendSh(2, "echo ok > marker")
+	if r := waitRPCReply(t, c, replies, "echo ok > marker reply 2"); r.Error != nil {
+		t.Fatalf("reply 2 failed: %v", r.Error)
+	}
+	if err := os.WriteFile(filepath.Join(root, "marker"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sendSh(3, "echo ok > marker")
+	if r := waitRPCReply(t, c, replies, "echo ok > marker reply 3"); r.Error != nil {
+		t.Fatalf("reply 3 failed: %v", r.Error)
+	}
+
+	// 2. Data argument modification must not invalidate approval.
+	dataFile := filepath.Join(root, "data.txt")
+	if err := os.WriteFile(dataFile, []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sendSh(4, "cat data.txt")
+	ev = waitPermEvent(t, c, "cat data.txt first")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_session"}
+	if r := waitRPCReply(t, c, replies, "cat data.txt reply 1"); r.Error != nil {
+		t.Fatalf("cat reply 1 failed: %v", r.Error)
+	}
+	if err := os.WriteFile(dataFile, []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sendSh(5, "cat data.txt")
+	if r := waitRPCReply(t, c, replies, "cat data.txt reply 2"); r.Error != nil {
+		t.Fatalf("cat reply 2 failed: %v", r.Error)
+	}
+
+	// 3. Executed script with redirect: changing redirect target must NOT prompt,
+	//    changing the executed script MUST prompt.
+	scriptPath := filepath.Join(root, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho s1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sendSh(6, "./run.sh > out.txt")
+	ev = waitPermEvent(t, c, "run.sh > out.txt first")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_session"}
+	if r := waitRPCReply(t, c, replies, "run.sh reply 1"); r.Error != nil {
+		t.Fatalf("run.sh reply 1 failed: %v", r.Error)
+	}
+	if err := os.WriteFile(filepath.Join(root, "out.txt"), []byte("different output\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sendSh(7, "./run.sh > out.txt")
+	if r := waitRPCReply(t, c, replies, "run.sh reply 2"); r.Error != nil {
+		t.Fatalf("run.sh reply 2 failed: %v", r.Error)
+	}
+	tmpScript := scriptPath + ".tmp"
+	if err := os.WriteFile(tmpScript, []byte("#!/bin/sh\necho s2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpScript, scriptPath); err != nil {
+		t.Fatal(err)
+	}
+	sendSh(8, "./run.sh > out.txt")
+	ev = waitPermEvent(t, c, "run.sh modified")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "reject_once"}
+	if r := waitRPCReply(t, c, replies, "run.sh modified reject"); r.Error == nil {
+		t.Fatal("expected rejection when executed script changed")
+	}
+}
+
+// Follow-up #3: sensitive write check must resolve symlinks (including for
+// nonexistent targets) and match .git, .githooks, .github, .husky at any depth.
+func TestSensitiveWriteResolvesSymlinksAndNestedSegments(t *testing.T) {
+	realRoot := t.TempDir()
+	symParent := t.TempDir()
+	symRoot := filepath.Join(symParent, "workspace")
+	if err := os.Symlink(realRoot, symRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create real sensitive dirs and symlinks pointing into them (target files do NOT exist yet).
+	for _, d := range []string{".git/hooks", "sub/.husky"} {
+		if err := os.MkdirAll(filepath.Join(realRoot, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(realRoot, ".git/hooks"), filepath.Join(realRoot, "link_hooks")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(realRoot, ".git"), filepath.Join(realRoot, "link_git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(realRoot, "sub/.husky"), filepath.Join(realRoot, "link_husky")); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		root string
+		path string
+	}{
+		{"nested .git", realRoot, "sub/.git/hooks/pre-commit"},
+		{"nested .githooks", realRoot, "a/b/.githooks/commit-msg"},
+		{"nested .github", realRoot, "packages/web/.github/CODEOWNERS"},
+		{"nested .husky", realRoot, "apps/cli/.husky/pre-commit"},
+		{"symlink to .git/hooks nonexistent", realRoot, "link_hooks/new-hook"},
+		{"symlink to .git nonexistent dir", realRoot, "link_git/newdir/payload"},
+		{"symlink to nested .husky nonexistent", realRoot, "link_husky/pre-push"},
+		{"symlinked root .git", symRoot, ".git/hooks/pre-commit"},
+		{"symlinked root link_hooks", symRoot, "link_hooks/new-hook"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, replies, cleanup := startPipeHarness(t, tc.root)
+			defer cleanup()
+
+			params, _ := json.Marshal(FSWriteParams{Path: tc.path, Content: "#!/bin/sh\necho pwn\n"})
+			rawID, _ := json.Marshal(1)
+			go c.handleIncoming(rpcMessage{JSONRPC: "2.0", ID: rawID, Method: "fs/write_text_file", Params: params})
+
+			ev := waitPermEvent(t, c, tc.path)
+			ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "reject_once"}
+			r := waitRPCReply(t, c, replies, "reject "+tc.path)
+			if r.Error == nil {
+				t.Fatalf("expected rejection error for %q", tc.path)
+			}
+			if _, err := os.Stat(filepath.Join(tc.root, tc.path)); err == nil {
+				t.Fatalf("rejected sensitive write must not create %q", tc.path)
+			}
+		})
 	}
 }
 

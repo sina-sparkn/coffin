@@ -833,26 +833,21 @@ func formatSortedEnv(env []EnvVariable) []string {
 	return out
 }
 
-// scriptFingerprint hashes existing regular project files referenced by command
-// or args so session approval is invalidated if an approved script is rewritten.
+// scriptFingerprint hashes only executed local scripts (not redirect targets
+// or data arguments) so session approval is invalidated if an approved script
+// is rewritten while commands like `echo ok > marker` stay approved.
 func (c *Client) scriptFingerprint(cwd, command string, args []string) string {
 	if c.ProjectRoot == "" {
 		return ""
 	}
-	var tokens []string
-	tokens = append(tokens, command)
-	for _, a := range args {
-		tokens = append(tokens, a)
-		for _, tok := range strings.Fields(a) {
-			tok = strings.Trim(tok, "\"'`;|&()<>")
-			if tok != "" {
-				tokens = append(tokens, tok)
-			}
-		}
+	candidates := scriptTargetsFromInvocation(command, args)
+	if len(candidates) == 0 {
+		return ""
 	}
+	realRoot := realProjectRoot(c.ProjectRoot)
 	seen := make(map[string]bool)
 	var entries []string
-	for _, tok := range tokens {
+	for _, tok := range candidates {
 		if tok == "" || strings.HasPrefix(tok, "-") {
 			continue
 		}
@@ -874,7 +869,7 @@ func (c *Client) scriptFingerprint(cwd, command string, args []string) string {
 			continue
 		}
 		sum := sha256.Sum256(data)
-		rel, rerr := filepath.Rel(c.ProjectRoot, resolved)
+		rel, rerr := filepath.Rel(realRoot, resolved)
 		if rerr != nil {
 			rel = resolved
 		}
@@ -888,13 +883,333 @@ func (c *Client) scriptFingerprint(cwd, command string, args []string) string {
 	return hex.EncodeToString(h[:])
 }
 
+func scriptTargetsFromInvocation(command string, args []string) []string {
+	var out []string
+	collectExecutedScripts(command, args, 0, &out)
+	return out
+}
+
+func isWrapperBin(base string) bool {
+	switch base {
+	case "env", "exec", "command", "time", "nohup", "nice", "sudo", "doas":
+		return true
+	}
+	return false
+}
+
+func isShellBin(base string) bool {
+	switch base {
+	case "sh", "bash", "dash", "zsh", "ash", "ksh":
+		return true
+	}
+	return false
+}
+
+func isScriptInterpreter(base string) bool {
+	switch base {
+	case "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "lua":
+		return true
+	}
+	return false
+}
+
+func isEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		ch := tok[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (i > 0 && ch >= '0' && ch <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isShortShellCFlag(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' || strings.HasPrefix(tok, "--") {
+		return false
+	}
+	return strings.ContainsRune(tok[1:], 'c')
+}
+
+func collectExecutedScripts(command string, args []string, depth int, out *[]string) {
+	if depth > 4 {
+		return
+	}
+	cmd := strings.TrimSpace(command)
+	rest := args
+	for cmd != "" {
+		base := strings.ToLower(filepath.Base(cmd))
+		if isEnvAssignment(cmd) {
+			if len(rest) == 0 {
+				return
+			}
+			cmd, rest = rest[0], rest[1:]
+			continue
+		}
+		if isWrapperBin(base) {
+			i := 0
+			for i < len(rest) {
+				tok := rest[i]
+				if tok == "--" {
+					i++
+					break
+				}
+				if strings.HasPrefix(tok, "-") {
+					// Skip wrapper flags that consume an argument (e.g. nice -n 10, env -u VAR).
+					if (base == "nice" && tok == "-n") || (base == "env" && (tok == "-u" || tok == "-C" || tok == "-S")) || (base == "sudo" && tok == "-u") {
+						i += 2
+						continue
+					}
+					i++
+					continue
+				}
+				if isEnvAssignment(tok) {
+					i++
+					continue
+				}
+				break
+			}
+			if i >= len(rest) {
+				return
+			}
+			cmd, rest = rest[i], rest[i+1:]
+			continue
+		}
+		break
+	}
+	if cmd == "" {
+		return
+	}
+	*out = append(*out, cmd)
+	base := strings.ToLower(filepath.Base(cmd))
+	switch {
+	case isShellBin(base):
+		for i := 0; i < len(rest); i++ {
+			tok := rest[i]
+			if tok == "--" {
+				if i+1 < len(rest) {
+					*out = append(*out, rest[i+1])
+				}
+				return
+			}
+			if isShortShellCFlag(tok) && i+1 < len(rest) {
+				for _, seg := range splitShellSegmentsQuoted(rest[i+1]) {
+					words := stripShellRedirects(splitShellWords(seg))
+					if len(words) > 0 {
+						collectExecutedScripts(words[0], words[1:], depth+1, out)
+					}
+				}
+				return
+			}
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			*out = append(*out, tok)
+			return
+		}
+	case isScriptInterpreter(base):
+		for i := 0; i < len(rest); i++ {
+			tok := rest[i]
+			if tok == "--" {
+				if i+1 < len(rest) {
+					*out = append(*out, rest[i+1])
+				}
+				return
+			}
+			// Inline code execution (-c, -e, -m) has no script file argument.
+			if tok == "-c" || tok == "-e" || tok == "-m" || tok == "--eval" {
+				return
+			}
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			if (base == "deno" || base == "bun") && tok == "run" {
+				continue
+			}
+			*out = append(*out, tok)
+			return
+		}
+	}
+}
+
+func splitShellSegmentsQuoted(s string) []string {
+	var segs []string
+	var cur strings.Builder
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if quote != '\'' && ch == '\\' {
+			cur.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			cur.WriteByte(ch)
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ';' || ch == '&' || ch == '|' || ch == '\n' {
+			// Preserve fd redirections like >&2, 2>&1, &>, >| inside the segment.
+			if ch == '&' && (cur.Len() > 0 && (cur.String()[cur.Len()-1] == '>' || cur.String()[cur.Len()-1] == '<')) {
+				cur.WriteByte(ch)
+				continue
+			}
+			if ch == '&' && i+1 < len(s) && s[i+1] == '>' {
+				cur.WriteByte(ch)
+				continue
+			}
+			if ch == '|' && cur.Len() > 0 && cur.String()[cur.Len()-1] == '>' {
+				cur.WriteByte(ch)
+				continue
+			}
+			if seg := strings.TrimSpace(cur.String()); seg != "" {
+				segs = append(segs, seg)
+			}
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if seg := strings.TrimSpace(cur.String()); seg != "" {
+		segs = append(segs, seg)
+	}
+	return segs
+}
+
+func splitShellWords(s string) []string {
+	var words []string
+	var cur strings.Builder
+	hasWord := false
+	var quote byte
+	escaped := false
+	flush := func() {
+		if hasWord {
+			words = append(words, cur.String())
+			cur.Reset()
+			hasWord = false
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			cur.WriteByte(ch)
+			hasWord = true
+			escaped = false
+			continue
+		}
+		if quote != '\'' && ch == '\\' {
+			escaped = true
+			hasWord = true
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(ch)
+				hasWord = true
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			hasWord = true
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			flush()
+			continue
+		}
+		if ch == '>' || ch == '<' {
+			// Keep fd prefixes like 2> or &> attached to the operator token.
+			curStr := cur.String()
+			isPrefix := curStr == "&" || (len(curStr) > 0 && allDigits(curStr))
+			if !isPrefix {
+				flush()
+			}
+			cur.WriteByte(ch)
+			hasWord = true
+			for i+1 < len(s) && (s[i+1] == '>' || s[i+1] == '<' || s[i+1] == '&' || s[i+1] == '|') {
+				i++
+				cur.WriteByte(s[i])
+			}
+			flush()
+			continue
+		}
+		cur.WriteByte(ch)
+		hasWord = true
+	}
+	flush()
+	return words
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isRedirectOperator(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if strings.HasPrefix(tok, "&>") || strings.HasPrefix(tok, ">") || strings.HasPrefix(tok, "<") {
+		return true
+	}
+	// Match numeric fd prefixes like 2>, 1>>, 0<, 2>&1.
+	i := 0
+	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+		i++
+	}
+	return i > 0 && i < len(tok) && (tok[i] == '>' || tok[i] == '<')
+}
+
+func stripShellRedirects(words []string) []string {
+	out := make([]string, 0, len(words))
+	for i := 0; i < len(words); i++ {
+		tok := words[i]
+		if isRedirectOperator(tok) {
+			// Standalone operator consumes the following redirect target token.
+			if tok == ">" || tok == ">>" || tok == "<" || tok == "<<" || tok == "<<<" ||
+				tok == "<>" || tok == ">|" || tok == "&>" || tok == "&>>" ||
+				tok == ">&" || tok == "<&" ||
+				strings.HasSuffix(tok, ">") || strings.HasSuffix(tok, "<") ||
+				strings.HasSuffix(tok, ">&") || strings.HasSuffix(tok, "<&") {
+				i++
+			}
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
 func (c *Client) confirmSensitiveWrite(msgID json.RawMessage, p FSWriteParams) (bool, error) {
 	resolved, err := ResolveWithinRoot(c.ProjectRoot, p.Path)
 	if err != nil {
 		return false, err
 	}
 	rel := p.Path
-	if r, rerr := filepath.Rel(c.ProjectRoot, resolved); rerr == nil {
+	if r, rerr := filepath.Rel(realProjectRoot(c.ProjectRoot), resolved); rerr == nil {
 		rel = r
 	}
 	sensitive, reason := isSensitiveWritePath(rel)
@@ -949,9 +1264,7 @@ func (c *Client) confirmTerminalCreate(msgID json.RawMessage, p TerminalCreatePa
 	dangerLevel, dangerReason := ClassifyCommand(p.Command, p.Args)
 
 	c.termPolicyMu.Lock()
-	allowed := c.terminalPolicy == "always" ||
-		(c.terminalPolicy == "session" && dangerLevel != DangerHigh) ||
-		c.termSessionAllowed[exactKey]
+	allowed := c.terminalPolicy == "always" || c.termSessionAllowed[exactKey]
 	c.termPolicyMu.Unlock()
 	if allowed {
 		return true, nil
