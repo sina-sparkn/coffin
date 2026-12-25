@@ -64,13 +64,13 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 	}
 	lines = append(lines, t.DialogTitleBar("Permission Required", innerW, queueInfo))
 
-	title := p.toolCall.Title
+	title := styles.EscapeControl(p.toolCall.Title, false)
 	if title == "" {
 		title = "Tool call"
 	}
 	kindChip := ""
 	if p.toolCall.Kind != "" {
-		kindChip = " " + t.BadgeInfo.Render(strings.ToUpper(p.toolCall.Kind))
+		kindChip = " " + t.BadgeInfo.Render(strings.ToUpper(styles.EscapeControl(p.toolCall.Kind, false)))
 	}
 	if totalAdd > 0 || totalDel > 0 {
 		kindChip += " " + t.BadgeSubtle.Render(fmt.Sprintf("+%d −%d", totalAdd, totalDel))
@@ -78,19 +78,13 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 	if p.fullscreen {
 		kindChip += " " + t.BadgeInfo.Render("FULLSCREEN")
 	}
-	if riskVal, ok := p.toolCall.RawInput["risk"].(string); ok && riskVal != "" {
-		switch {
-		case strings.HasPrefix(riskVal, "danger"):
-			kindChip += " " + t.BadgeError.Render("DANGER")
-		case strings.HasPrefix(riskVal, "safe"):
-			kindChip += " " + t.BadgeSuccess.Render("SAFE")
-		default:
-			kindChip += " " + t.BadgeWarn.Render("CAUTION")
-		}
+	// Audit #5: never render a green SAFE badge; show danger warnings only.
+	if riskVal, ok := p.toolCall.RawInput["risk"].(string); ok && strings.HasPrefix(riskVal, "danger") {
+		kindChip += " " + t.BadgeError.Render("DANGER")
 	}
 	lines = append(lines, t.ToolTitle.Render(styles.Truncate(title, max(8, innerW-lipgloss.Width(kindChip)-1)))+kindChip)
 	if p.cwd != "" {
-		lines = append(lines, t.Muted.Render("cwd: "+styles.Truncate(p.cwd, max(8, innerW-5))))
+		lines = append(lines, t.Muted.Render("cwd: "+styles.Truncate(styles.EscapeControl(p.cwd, false), max(8, innerW-5))))
 	}
 	lines = append(lines, "")
 
@@ -112,7 +106,8 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 		sort.Strings(keys)
 		var raw []string
 		for _, k := range keys {
-			raw = append(raw, fmt.Sprintf("%s: %v", k, p.toolCall.RawInput[k]))
+			val := styles.EscapeControl(fmt.Sprintf("%v", p.toolCall.RawInput[k]), false)
+			raw = append(raw, fmt.Sprintf("%s: %s", styles.EscapeControl(k, false), val))
 		}
 		bodyLines = strings.Split(wrapText(strings.Join(raw, "\n"), innerW), "\n")
 	}

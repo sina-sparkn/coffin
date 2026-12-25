@@ -161,9 +161,15 @@ func TestCheckLogWritable(t *testing.T) {
 	t.Setenv("COFFIN_LOG", "")
 	stateDir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateDir)
+	status, _, err := CheckLogWritable()
+	if err != nil || status != "disabled" {
+		t.Fatalf("expected opt-in disabled log when COFFIN_LOG is unset, got status=%q err=%v", status, err)
+	}
+
+	t.Setenv("COFFIN_LOG", "on")
 	status, target, err := CheckLogWritable()
 	if err != nil || status != "writable" || target == "" {
-		t.Fatalf("expected writable log dir, got status=%q target=%q err=%v", status, target, err)
+		t.Fatalf("expected writable log dir when COFFIN_LOG=on, got status=%q target=%q err=%v", status, target, err)
 	}
 	// Non-destructive check must not create nonexistent log directory.
 	if _, statErr := os.Stat(filepath.Join(stateDir, "coffin", "logs")); statErr == nil {

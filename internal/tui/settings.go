@@ -45,7 +45,7 @@ func settingsItems() []settingItem {
 		{
 			id:    "terminal_policy",
 			label: "Terminal Policy",
-			desc:  "Confirmation rule for agent terminal/create (ask, session, always)",
+			desc:  "terminal/create: ask, session (non-danger), or always",
 			value: func(c config.Config) string { return c.TerminalPolicy },
 			cycle: func(c *config.Config, dir int) {
 				c.TerminalPolicy = cycleString(c.TerminalPolicy, termPolicyChoices, dir)

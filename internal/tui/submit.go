@@ -265,9 +265,10 @@ func (m Model) exportConversation(rawPath string) (tea.Model, tea.Cmd) {
 	if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
 		return m, m.setNotice("export failed: " + err.Error())
 	}
-	if err := os.WriteFile(resolved, []byte(md), 0o644); err != nil {
+	if err := os.WriteFile(resolved, []byte(md), 0o600); err != nil {
 		return m, m.setNotice("export failed: " + err.Error())
 	}
+	_ = os.Chmod(resolved, 0o600)
 	rel, _ := filepath.Rel(s.cwd, resolved)
 	if rel == "" {
 		rel = resolved

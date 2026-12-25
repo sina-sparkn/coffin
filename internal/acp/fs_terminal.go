@@ -77,6 +77,26 @@ func (c *Client) readTextFile(p FSReadParams) (string, error) {
 	return text, nil
 }
 
+// isSensitiveWritePath reports whether rel targets VCS hooks, CI workflows,
+// or Coffin configuration files that can execute code or weaken safeguards.
+func isSensitiveWritePath(rel string) (bool, string) {
+	norm := strings.ToLower(filepath.ToSlash(filepath.Clean(rel)))
+	norm = strings.TrimPrefix(norm, "./")
+	switch {
+	case norm == ".git" || strings.HasPrefix(norm, ".git/"):
+		return true, "writes inside .git/ (can install executable hooks or alter repository config)"
+	case norm == ".githooks" || strings.HasPrefix(norm, ".githooks/"):
+		return true, "writes inside .githooks/ (executable git hooks)"
+	case strings.HasPrefix(norm, ".github/workflows/") || strings.HasPrefix(norm, ".github/actions/"):
+		return true, "writes CI workflow/action definition"
+	case norm == ".gitlab-ci.yml" || norm == ".gitlab-ci.yaml" || strings.HasPrefix(norm, ".circleci/"):
+		return true, "writes CI pipeline configuration"
+	case strings.Contains(norm, ".config/coffin") || strings.HasSuffix(norm, "coffin/config.json") || norm == ".coffin.json":
+		return true, "writes Coffin configuration"
+	}
+	return false, ""
+}
+
 // writeTextFile writes atomically via a temporary file in the target directory
 // so interrupted writes cannot truncate or corrupt project files.
 func (c *Client) writeTextFile(p FSWriteParams) error {
@@ -90,24 +110,30 @@ func (c *Client) writeTextFile(p FSWriteParams) error {
 	}
 	perm := os.FileMode(0o644)
 	existed := false
+	hasSnapshot := true
 	oldContent := ""
 	if info, err := os.Stat(resolved); err == nil {
 		perm = info.Mode().Perm()
 		existed = true
+		hasSnapshot = false
 		if info.Size() <= maxReadFileBytes {
 			if f, oerr := os.Open(resolved); oerr == nil {
 				if data, rerr := readBounded(f, maxReadFileBytes, p.Path); rerr == nil {
 					oldContent = string(data)
+					hasSnapshot = true
 				}
 				_ = f.Close()
 			}
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		existed = true
+		hasSnapshot = false
 	}
 	rel := p.Path
 	if r, rerr := filepath.Rel(c.ProjectRoot, resolved); rerr == nil {
 		rel = r
 	}
-	if c.OnBeforeWrite != nil {
+	if c.OnBeforeWrite != nil && hasSnapshot {
 		c.OnBeforeWrite(rel, existed, oldContent, p.Content)
 	}
 	tmp, err := os.CreateTemp(dir, ".coffin-tmp-*")
@@ -139,10 +165,11 @@ func (c *Client) writeTextFile(p FSWriteParams) error {
 	c.emit(Event{
 		Kind: EventFileWrite,
 		FileWrite: &FileWriteSnapshot{
-			Path:       rel,
-			Existed:    existed,
-			OldContent: oldContent,
-			NewContent: p.Content,
+			Path:        rel,
+			Existed:     existed,
+			HasSnapshot: hasSnapshot,
+			OldContent:  oldContent,
+			NewContent:  p.Content,
 		},
 	})
 	return nil

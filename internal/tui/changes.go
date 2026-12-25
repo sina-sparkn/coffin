@@ -13,13 +13,14 @@ import (
 )
 
 type fileChange struct {
-	path       string
-	existed    bool
-	oldContent string
-	newContent string
-	added      int
-	removed    int
-	reverted   bool
+	path        string
+	existed     bool
+	hasSnapshot bool
+	oldContent  string
+	newContent  string
+	added       int
+	removed     int
+	reverted    bool
 }
 
 // diffStats counts added and removed lines in a unified diff between oldText and newText.
@@ -47,14 +48,19 @@ func (s *session) recordFileChange(snap *acp.FileWriteSnapshot) {
 	}
 	fc, ok := s.changes[snap.Path]
 	if !ok {
-		added, removed := diffStats(snap.Path, snap.OldContent, snap.NewContent)
+		hasSnap := snap.HasSnapshot || !snap.Existed
+		added, removed := 0, 0
+		if hasSnap {
+			added, removed = diffStats(snap.Path, snap.OldContent, snap.NewContent)
+		}
 		fc = &fileChange{
-			path:       snap.Path,
-			existed:    snap.Existed,
-			oldContent: snap.OldContent,
-			newContent: snap.NewContent,
-			added:      added,
-			removed:    removed,
+			path:        snap.Path,
+			existed:     snap.Existed,
+			hasSnapshot: hasSnap,
+			oldContent:  snap.OldContent,
+			newContent:  snap.NewContent,
+			added:       added,
+			removed:     removed,
 		}
 		s.changes[snap.Path] = fc
 		s.changeOrder = append(s.changeOrder, snap.Path)
@@ -63,10 +69,15 @@ func (s *session) recordFileChange(snap *acp.FileWriteSnapshot) {
 	// Preserve the original pre-session snapshot so revert restores true initial state.
 	fc.newContent = snap.NewContent
 	fc.reverted = false
-	fc.added, fc.removed = diffStats(fc.path, fc.oldContent, fc.newContent)
+	if fc.hasSnapshot {
+		fc.added, fc.removed = diffStats(fc.path, fc.oldContent, fc.newContent)
+	}
 }
 
 func (m *Model) revertFileChange(s *session, fc *fileChange) error {
+	if fc.existed && !fc.hasSnapshot {
+		return fmt.Errorf("cannot revert %s: no pre-write snapshot was captured (file >4 MiB or unreadable)", fc.path)
+	}
 	resolved, err := acp.ResolveWithinRoot(s.cwd, fc.path)
 	if err != nil {
 		return err

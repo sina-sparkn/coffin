@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"charm.land/bubbles/v2/viewport"
@@ -9,7 +11,6 @@ import (
 	"coffin/internal/acp"
 	"coffin/internal/agents"
 	"coffin/internal/styles"
-	"context"
 )
 
 func (m Model) launchSession(a agents.Agent, resumeID string, sessionPK int64, title, cwd string) (tea.Model, tea.Cmd) {
@@ -417,12 +418,13 @@ func (m Model) closeActiveSession() (tea.Model, tea.Cmd) {
 	}
 	m.dropPermissionsForSession(s.id)
 	if s.client != nil {
-		if s.client.Capabilities.CanCloseSession() {
+		client := s.client
+		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = s.client.CloseSession(ctx)
+			_ = client.CloseSession(ctx)
 			cancel()
-		}
-		s.client.Stop()
+			client.Stop()
+		}()
 	}
 	m.sessions = append(m.sessions[:m.activeIdx], m.sessions[m.activeIdx+1:]...)
 	if len(m.sessions) == 0 {
@@ -452,6 +454,7 @@ func (m *Model) stopAll() {
 		}
 	}
 	m.permQueue = nil
+	var clients []*acp.Client
 	for _, s := range m.sessions {
 		if s.turnCancel != nil {
 			s.turnCancel()
@@ -460,9 +463,19 @@ func (m *Model) stopAll() {
 			s.shellCancel()
 		}
 		if s.client != nil {
-			s.client.Stop()
+			clients = append(clients, s.client)
 		}
 	}
+	// Stop all active agent clients concurrently so quitting does not block sequentially.
+	var wg sync.WaitGroup
+	for _, c := range clients {
+		wg.Add(1)
+		go func(cl *acp.Client) {
+			defer wg.Done()
+			cl.Stop()
+		}(c)
+	}
+	wg.Wait()
 }
 
 func findPermByKind(opts []acp.PermissionOption, kind string) *acp.PermissionOption {

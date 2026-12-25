@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,9 +44,10 @@ type Client struct {
 	OnBeforeWrite func(path string, existed bool, oldContent, newContent string)
 
 	termPolicyMu       sync.Mutex
-	terminalPolicy     string          // "ask" (default), "session", "always"
-	termSessionAllowed map[string]bool // exact "command\x00cwd" entries approved for this session
+	terminalPolicy     string          // "ask" (default), "session" (non-danger), "always"
+	termSessionAllowed map[string]bool // exact command+cwd+env+scriptHash entries approved for this session
 
+	stateMu         sync.Mutex
 	Capabilities    AgentCapabilities
 	AgentInfo       *Implementation
 	TierName        string
@@ -213,11 +218,19 @@ func (c *Client) handshake() {
 		}
 		return
 	}
+	c.stateMu.Lock()
 	c.Capabilities = initResp.AgentCapabilities
 	c.AgentInfo = initResp.AgentInfo
 	c.AuthMethods = initResp.AuthMethods
+	caps := c.Capabilities
+	c.stateMu.Unlock()
 
 	var setupCommands []AvailableCommand
+	var modes *SessionModeState
+	var models *SessionModelState
+	var thoughtLevels *SessionThoughtState
+	var configOpts []ConfigOption
+	var tierName string
 	if c.SessionID == "" {
 		var resp NewSessionResponse
 		err = c.call(hsCtx, "session/new", NewSessionParams{
@@ -239,25 +252,12 @@ func (c *Client) handshake() {
 			return
 		}
 		c.SessionID = resp.SessionID
-		c.Modes = resp.Modes
-		c.Models = resp.Models
-		c.ConfigOptions = resp.ConfigOptions
-		c.TierName = extractAntigravityTier(resp.Meta)
+		modes = resp.Modes
+		models = resp.Models
+		configOpts = resp.ConfigOptions
+		tierName = extractAntigravityTier(resp.Meta)
 		setupCommands = resp.AvailableCommands
-		if len(resp.ConfigOptions) > 0 {
-			if c.Models == nil {
-				c.Models, c.modelConfigID = modelStateFromConfigOptions(resp.ConfigOptions)
-			} else if _, cfgID := modelStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
-				c.modelConfigID = cfgID
-			}
-			if c.Modes == nil {
-				c.Modes, c.modeConfigID = modeStateFromConfigOptions(resp.ConfigOptions)
-			} else if _, cfgID := modeStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
-				c.modeConfigID = cfgID
-			}
-			c.ThoughtLevels, c.thoughtConfigID = thoughtStateFromConfigOptions(resp.ConfigOptions)
-		}
-	} else if c.Capabilities.CanResumeSession() {
+	} else if caps.CanResumeSession() {
 		var resp ResumeSessionResponse
 		err = c.call(hsCtx, "session/resume", ResumeSessionParams{
 			CWD:        c.ProjectRoot,
@@ -277,26 +277,13 @@ func (c *Client) handshake() {
 		c.cmdMu.Lock()
 		c.resumedVia = "resume"
 		c.cmdMu.Unlock()
-		c.Modes = resp.Modes
-		c.Models = resp.Models
-		c.ConfigOptions = resp.ConfigOptions
-		c.TierName = extractAntigravityTier(resp.Meta)
+		modes = resp.Modes
+		models = resp.Models
+		configOpts = resp.ConfigOptions
+		tierName = extractAntigravityTier(resp.Meta)
 		setupCommands = resp.AvailableCommands
-		if len(resp.ConfigOptions) > 0 {
-			if c.Models == nil {
-				c.Models, c.modelConfigID = modelStateFromConfigOptions(resp.ConfigOptions)
-			} else if _, cfgID := modelStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
-				c.modelConfigID = cfgID
-			}
-			if c.Modes == nil {
-				c.Modes, c.modeConfigID = modeStateFromConfigOptions(resp.ConfigOptions)
-			} else if _, cfgID := modeStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
-				c.modeConfigID = cfgID
-			}
-			c.ThoughtLevels, c.thoughtConfigID = thoughtStateFromConfigOptions(resp.ConfigOptions)
-		}
 	} else {
-		if !c.Capabilities.CanLoadSession() {
+		if !caps.CanLoadSession() {
 			c.emit(Event{Kind: EventError, Err: fmt.Errorf("%s does not support resuming sessions", c.AgentName)})
 			c.Stop()
 			return
@@ -317,25 +304,37 @@ func (c *Client) handshake() {
 		c.cmdMu.Lock()
 		c.resumedVia = "load"
 		c.cmdMu.Unlock()
-		c.Modes = resp.Modes
-		c.Models = resp.Models
-		c.ConfigOptions = resp.ConfigOptions
-		c.TierName = extractAntigravityTier(resp.Meta)
+		modes = resp.Modes
+		models = resp.Models
+		configOpts = resp.ConfigOptions
+		tierName = extractAntigravityTier(resp.Meta)
 		setupCommands = resp.AvailableCommands
-		if len(resp.ConfigOptions) > 0 {
-			if c.Models == nil {
-				c.Models, c.modelConfigID = modelStateFromConfigOptions(resp.ConfigOptions)
-			} else if _, cfgID := modelStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
-				c.modelConfigID = cfgID
-			}
-			if c.Modes == nil {
-				c.Modes, c.modeConfigID = modeStateFromConfigOptions(resp.ConfigOptions)
-			} else if _, cfgID := modeStateFromConfigOptions(resp.ConfigOptions); cfgID != "" {
-				c.modeConfigID = cfgID
-			}
-			c.ThoughtLevels, c.thoughtConfigID = thoughtStateFromConfigOptions(resp.ConfigOptions)
-		}
 	}
+	c.stateMu.Lock()
+	c.Modes = modes
+	c.Models = models
+	c.ConfigOptions = configOpts
+	c.TierName = tierName
+	if len(configOpts) > 0 {
+		if c.Models == nil {
+			c.Models, c.modelConfigID = modelStateFromConfigOptions(configOpts)
+		} else if _, cfgID := modelStateFromConfigOptions(configOpts); cfgID != "" {
+			c.modelConfigID = cfgID
+		}
+		if c.Modes == nil {
+			c.Modes, c.modeConfigID = modeStateFromConfigOptions(configOpts)
+		} else if _, cfgID := modeStateFromConfigOptions(configOpts); cfgID != "" {
+			c.modeConfigID = cfgID
+		}
+		c.ThoughtLevels, c.thoughtConfigID = thoughtStateFromConfigOptions(configOpts)
+	}
+	modes = c.Modes
+	models = c.Models
+	thoughtLevels = c.ThoughtLevels
+	modeCfgID := c.modeConfigID
+	modelCfgID := c.modelConfigID
+	thoughtCfgID := c.thoughtConfigID
+	c.stateMu.Unlock()
 	if len(setupCommands) > 0 {
 		c.cmdMu.Lock()
 		useSetup := !c.commandsFromUpdate
@@ -347,14 +346,14 @@ func (c *Client) handshake() {
 			c.emit(Event{Kind: EventCommands, Commands: setupCommands})
 		}
 	}
-	if c.Modes != nil {
-		c.emit(Event{Kind: EventModes, Modes: c.Modes, ModeID: c.Modes.CurrentModeID, ConfigID: c.modeConfigID})
+	if modes != nil {
+		c.emit(Event{Kind: EventModes, Modes: modes, ModeID: modes.CurrentModeID, ConfigID: modeCfgID})
 	}
-	if c.Models != nil {
-		c.emit(Event{Kind: EventModels, Models: c.Models, ModelID: c.Models.CurrentModelID, ConfigID: c.modelConfigID})
+	if models != nil {
+		c.emit(Event{Kind: EventModels, Models: models, ModelID: models.CurrentModelID, ConfigID: modelCfgID})
 	}
-	if c.ThoughtLevels != nil {
-		c.emit(Event{Kind: EventThoughtLevels, ThoughtLevels: c.ThoughtLevels, ThoughtLevel: c.ThoughtLevels.CurrentLevelID, ConfigID: c.thoughtConfigID})
+	if thoughtLevels != nil {
+		c.emit(Event{Kind: EventThoughtLevels, ThoughtLevels: thoughtLevels, ThoughtLevel: thoughtLevels.CurrentLevelID, ConfigID: thoughtCfgID})
 	}
 	c.emit(Event{Kind: EventReady, SessionID: c.SessionID})
 }
@@ -589,11 +588,14 @@ func (c *Client) Cancel() error {
 // SetMode switches the agent's active session mode via session/set_mode or
 // session/set_config_option when modes came from configOptions.
 func (c *Client) SetMode(ctx context.Context, modeID string) error {
-	if c.modeConfigID != "" {
+	c.stateMu.Lock()
+	cfgID := c.modeConfigID
+	c.stateMu.Unlock()
+	if cfgID != "" {
 		var resp SetConfigOptionResponse
 		err := c.call(ctx, "session/set_config_option", map[string]any{
 			"sessionId": c.SessionID,
-			"configId":  c.modeConfigID,
+			"configId":  cfgID,
 			"value":     modeID,
 		}, &resp)
 		if err == nil {
@@ -610,11 +612,14 @@ func (c *Client) SetMode(ctx context.Context, modeID string) error {
 // SetModel switches the agent's active model via session/set_config_option
 // (ACP v1 standard) or legacy session/set_model.
 func (c *Client) SetModel(ctx context.Context, modelID string) error {
-	if c.modelConfigID != "" {
+	c.stateMu.Lock()
+	cfgID := c.modelConfigID
+	c.stateMu.Unlock()
+	if cfgID != "" {
 		var resp SetConfigOptionResponse
 		err := c.call(ctx, "session/set_config_option", map[string]any{
 			"sessionId": c.SessionID,
-			"configId":  c.modelConfigID,
+			"configId":  cfgID,
 			"value":     modelID,
 		}, &resp)
 		if err == nil {
@@ -630,7 +635,9 @@ func (c *Client) SetModel(ctx context.Context, modelID string) error {
 
 // SetThoughtLevel switches the agent's thinking/effort level via session/set_config_option.
 func (c *Client) SetThoughtLevel(ctx context.Context, levelID string) error {
+	c.stateMu.Lock()
 	cfgID := c.thoughtConfigID
+	c.stateMu.Unlock()
 	if cfgID == "" {
 		cfgID = "thought_level"
 	}
@@ -648,7 +655,10 @@ func (c *Client) SetThoughtLevel(ctx context.Context, levelID string) error {
 
 // CloseSession sends session/close when supported by the agent.
 func (c *Client) CloseSession(ctx context.Context) error {
-	if c.SessionID == "" || !c.Capabilities.CanCloseSession() {
+	c.stateMu.Lock()
+	canClose := c.Capabilities.CanCloseSession()
+	c.stateMu.Unlock()
+	if c.SessionID == "" || !canClose {
 		return nil
 	}
 	return c.call(ctx, "session/close", map[string]any{"sessionId": c.SessionID}, nil)
@@ -656,7 +666,10 @@ func (c *Client) CloseSession(ctx context.Context) error {
 
 // ForkSession forks the current session via session/fork when supported.
 func (c *Client) ForkSession(ctx context.Context, cwd string) (string, error) {
-	if c.SessionID == "" || !c.Capabilities.CanForkSession() {
+	c.stateMu.Lock()
+	canFork := c.Capabilities.CanForkSession()
+	c.stateMu.Unlock()
+	if c.SessionID == "" || !canFork {
 		return "", errors.New("agent does not support session/fork")
 	}
 	var resp ForkSessionResponse
@@ -668,32 +681,39 @@ func (c *Client) applyConfigOptions(opts []ConfigOption) {
 	if len(opts) == 0 {
 		return
 	}
+	var pending []Event
+	c.stateMu.Lock()
 	c.ConfigOptions = opts
 	if ms, cfgID := modelStateFromConfigOptions(opts); ms != nil {
 		c.Models = ms
 		c.modelConfigID = cfgID
-		c.emit(Event{Kind: EventModels, Models: ms, ModelID: ms.CurrentModelID, ConfigID: cfgID})
+		pending = append(pending, Event{Kind: EventModels, Models: ms, ModelID: ms.CurrentModelID, ConfigID: cfgID})
 	}
 	if modes, cfgID := modeStateFromConfigOptions(opts); modes != nil {
 		c.Modes = modes
 		c.modeConfigID = cfgID
-		c.emit(Event{Kind: EventModes, Modes: modes, ModeID: modes.CurrentModeID, ConfigID: cfgID})
+		pending = append(pending, Event{Kind: EventModes, Modes: modes, ModeID: modes.CurrentModeID, ConfigID: cfgID})
 	}
 	if ts, cfgID := thoughtStateFromConfigOptions(opts); ts != nil {
 		c.ThoughtLevels = ts
 		c.thoughtConfigID = cfgID
-		c.emit(Event{Kind: EventThoughtLevels, ThoughtLevels: ts, ThoughtLevel: ts.CurrentLevelID, ConfigID: cfgID})
+		pending = append(pending, Event{Kind: EventThoughtLevels, ThoughtLevels: ts, ThoughtLevel: ts.CurrentLevelID, ConfigID: cfgID})
+	}
+	c.stateMu.Unlock()
+	for _, ev := range pending {
+		c.emit(ev)
 	}
 }
 
-// Stop terminates the agent subprocess tree and any active managed terminals.
+// Stop terminates the agent subprocess tree and any active managed terminals concurrently.
 func (c *Client) Stop() {
 	c.stopOnce.Do(func() { close(c.stopCh) })
 	c.cancel()
 
 	c.termMu.Lock()
+	terms := make([]*managedTerminal, 0, len(c.terminals))
 	for _, t := range c.terminals {
-		killProcessGroup(t.cmd, t.done)
+		terms = append(terms, t)
 	}
 	c.termMu.Unlock()
 
@@ -704,9 +724,22 @@ func (c *Client) Stop() {
 	}
 	c.writeMu.Unlock()
 
-	if c.cmd != nil {
-		killProcessGroup(c.cmd, c.procDone)
+	var wg sync.WaitGroup
+	for _, t := range terms {
+		wg.Add(1)
+		go func(mt *managedTerminal) {
+			defer wg.Done()
+			killProcessGroup(mt.cmd, mt.done)
+		}(t)
 	}
+	if c.cmd != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			killProcessGroup(c.cmd, c.procDone)
+		}()
+	}
+	wg.Wait()
 
 	c.logMu.Lock()
 	if c.logFile != nil {
@@ -762,17 +795,139 @@ func (c *Client) SetTerminalPolicy(policy string) {
 	}
 }
 
+func needsShellQuote(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == ' ' || r == '"' || r == '\'' {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) formatTerminalCommand(p TerminalCreateParams) string {
 	parts := make([]string, 0, 1+len(p.Args))
-	parts = append(parts, p.Command)
+	if needsShellQuote(p.Command) {
+		parts = append(parts, strconv.Quote(p.Command))
+	} else {
+		parts = append(parts, p.Command)
+	}
 	for _, a := range p.Args {
-		if strings.ContainsAny(a, " \t\n\"'") {
+		if needsShellQuote(a) {
 			parts = append(parts, strconv.Quote(a))
 		} else {
 			parts = append(parts, a)
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+func formatSortedEnv(env []EnvVariable) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env))
+	for _, e := range env {
+		out = append(out, e.Name+"="+e.Value)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// scriptFingerprint hashes existing regular project files referenced by command
+// or args so session approval is invalidated if an approved script is rewritten.
+func (c *Client) scriptFingerprint(cwd, command string, args []string) string {
+	if c.ProjectRoot == "" {
+		return ""
+	}
+	var tokens []string
+	tokens = append(tokens, command)
+	for _, a := range args {
+		tokens = append(tokens, a)
+		for _, tok := range strings.Fields(a) {
+			tok = strings.Trim(tok, "\"'`;|&()<>")
+			if tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+	seen := make(map[string]bool)
+	var entries []string
+	for _, tok := range tokens {
+		if tok == "" || strings.HasPrefix(tok, "-") {
+			continue
+		}
+		candidate := tok
+		if !filepath.IsAbs(candidate) && cwd != "" {
+			candidate = filepath.Join(cwd, candidate)
+		}
+		resolved, err := ResolveWithinRoot(c.ProjectRoot, candidate)
+		if err != nil || seen[resolved] {
+			continue
+		}
+		seen[resolved] = true
+		info, err := os.Stat(resolved)
+		if err != nil || info.IsDir() || info.Size() > maxReadFileBytes {
+			continue
+		}
+		data, err := os.ReadFile(resolved)
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256(data)
+		rel, rerr := filepath.Rel(c.ProjectRoot, resolved)
+		if rerr != nil {
+			rel = resolved
+		}
+		entries = append(entries, rel+":"+hex.EncodeToString(sum[:]))
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	sort.Strings(entries)
+	h := sha256.Sum256([]byte(strings.Join(entries, "\n")))
+	return hex.EncodeToString(h[:])
+}
+
+func (c *Client) confirmSensitiveWrite(msgID json.RawMessage, p FSWriteParams) (bool, error) {
+	resolved, err := ResolveWithinRoot(c.ProjectRoot, p.Path)
+	if err != nil {
+		return false, err
+	}
+	rel := p.Path
+	if r, rerr := filepath.Rel(c.ProjectRoot, resolved); rerr == nil {
+		rel = r
+	}
+	sensitive, reason := isSensitiveWritePath(rel)
+	if !sensitive {
+		return true, nil
+	}
+	replyCh := make(chan RequestPermissionOutcome, 1)
+	c.emit(Event{
+		Kind:   EventPermission,
+		PermID: "fswrite-" + normalizeID(msgID),
+		PermOpts: []PermissionOption{
+			{OptionID: "allow_once", Name: "Allow write once", Kind: "allow_once"},
+			{OptionID: "reject_once", Name: "Reject", Kind: "reject_once"},
+		},
+		ToolCall: ToolCall{
+			ToolCallID: "fswrite-" + normalizeID(msgID),
+			Title:      "Write sensitive file: " + rel,
+			Kind:       "edit",
+			RawInput: map[string]any{
+				"path": rel,
+				"risk": string(DangerHigh) + " (" + reason + ")",
+			},
+		},
+		PermReply: replyCh,
+	})
+	select {
+	case outcome := <-replyCh:
+		return outcome.Outcome == "selected" && outcome.OptionID == "allow_once", nil
+	case <-c.stopCh:
+		return false, errors.New("agent stopped")
+	case <-c.ctx.Done():
+		return false, c.ctx.Err()
+	}
 }
 
 func (c *Client) confirmTerminalCreate(msgID json.RawMessage, p TerminalCreateParams) (bool, error) {
@@ -788,16 +943,28 @@ func (c *Client) confirmTerminalCreate(msgID json.RawMessage, p TerminalCreatePa
 		cwd = resolved
 	}
 	fullCmd := c.formatTerminalCommand(p)
-	exactKey := fullCmd + "\x00" + cwd
+	sortedEnv := formatSortedEnv(p.Env)
+	scriptHash := c.scriptFingerprint(cwd, p.Command, p.Args)
+	exactKey := fullCmd + "\x00" + cwd + "\x00" + strings.Join(sortedEnv, "\x00") + "\x00" + scriptHash
+	dangerLevel, dangerReason := ClassifyCommand(p.Command, p.Args)
 
 	c.termPolicyMu.Lock()
-	allowed := c.terminalPolicy == "always" || c.terminalPolicy == "session" || c.termSessionAllowed[exactKey]
+	allowed := c.terminalPolicy == "always" ||
+		(c.terminalPolicy == "session" && dangerLevel != DangerHigh) ||
+		c.termSessionAllowed[exactKey]
 	c.termPolicyMu.Unlock()
 	if allowed {
 		return true, nil
 	}
 
-	dangerLevel, dangerReason := ClassifyCommand(p.Command, p.Args)
+	rawInput := map[string]any{
+		"command": fullCmd,
+		"cwd":     cwd,
+		"risk":    string(dangerLevel) + " (" + dangerReason + ")",
+	}
+	if len(sortedEnv) > 0 {
+		rawInput["env"] = strings.Join(sortedEnv, ", ")
+	}
 	replyCh := make(chan RequestPermissionOutcome, 1)
 	c.emit(Event{
 		Kind:   EventPermission,
@@ -811,11 +978,7 @@ func (c *Client) confirmTerminalCreate(msgID json.RawMessage, p TerminalCreatePa
 			ToolCallID: "term-" + normalizeID(msgID),
 			Title:      "Run terminal command: " + fullCmd,
 			Kind:       "execute",
-			RawInput: map[string]any{
-				"command": fullCmd,
-				"cwd":     cwd,
-				"risk":    string(dangerLevel) + " (" + dangerReason + ")",
-			},
+			RawInput:   rawInput,
 		},
 		PermReply: replyCh,
 	})
@@ -896,6 +1059,15 @@ func (c *Client) handleIncoming(msg rpcMessage) {
 		var params FSWriteParams
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			c.reply(msg.ID, nil, &RPCError{Code: -32602, Message: err.Error()})
+			return
+		}
+		ok, err := c.confirmSensitiveWrite(msg.ID, params)
+		if err != nil {
+			c.reply(msg.ID, nil, &RPCError{Code: -32000, Message: err.Error()})
+			return
+		}
+		if !ok {
+			c.reply(msg.ID, nil, &RPCError{Code: -32000, Message: "sensitive file write rejected by user"})
 			return
 		}
 		if err := c.writeTextFile(params); err != nil {
@@ -999,23 +1171,34 @@ func (c *Client) handleSessionUpdate(raw json.RawMessage) {
 	if ev.Kind == EventToolCall || ev.Kind == EventToolCallUpdate {
 		ev.ToolCall = c.mergeToolCall(ev.ToolCall)
 	}
-	if ev.Kind == EventModels {
-		c.Models = ev.Models
-		if ev.ConfigID != "" {
-			c.modelConfigID = ev.ConfigID
+	if ev.Kind == EventModels || ev.Kind == EventModel || ev.Kind == EventModes || ev.Kind == EventMode || ev.Kind == EventThoughtLevels {
+		c.stateMu.Lock()
+		switch ev.Kind {
+		case EventModels:
+			c.Models = ev.Models
+			if ev.ConfigID != "" {
+				c.modelConfigID = ev.ConfigID
+			}
+		case EventModel:
+			if c.Models != nil {
+				c.Models.CurrentModelID = ev.ModelID
+			}
+		case EventModes:
+			c.Modes = ev.Modes
+			if ev.ConfigID != "" {
+				c.modeConfigID = ev.ConfigID
+			}
+		case EventMode:
+			if c.Modes != nil {
+				c.Modes.CurrentModeID = ev.ModeID
+			}
+		case EventThoughtLevels:
+			c.ThoughtLevels = ev.ThoughtLevels
+			if ev.ConfigID != "" {
+				c.thoughtConfigID = ev.ConfigID
+			}
 		}
-	}
-	if ev.Kind == EventModel && c.Models != nil {
-		c.Models.CurrentModelID = ev.ModelID
-	}
-	if ev.Kind == EventModes {
-		c.Modes = ev.Modes
-		if ev.ConfigID != "" {
-			c.modeConfigID = ev.ConfigID
-		}
-	}
-	if ev.Kind == EventMode && c.Modes != nil {
-		c.Modes.CurrentModeID = ev.ModeID
+		c.stateMu.Unlock()
 	}
 	c.emit(ev)
 }

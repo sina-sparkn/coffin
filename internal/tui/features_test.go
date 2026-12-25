@@ -117,8 +117,8 @@ func TestChangesPanelSnapshotAndRevert(t *testing.T) {
 	m.height = 30
 	s := makeTestSession(1, "Changes", "Claude", root, stateIdle, 100, 30)
 	s.changes = make(map[string]*fileChange)
-	s.recordFileChange(&acp.FileWriteSnapshot{Path: "hello.txt", Existed: true, OldContent: "before\n", NewContent: "mid\n"})
-	s.recordFileChange(&acp.FileWriteSnapshot{Path: "hello.txt", Existed: true, OldContent: "mid\n", NewContent: "after\nline2\n"})
+	s.recordFileChange(&acp.FileWriteSnapshot{Path: "hello.txt", Existed: true, HasSnapshot: true, OldContent: "before\n", NewContent: "mid\n"})
+	s.recordFileChange(&acp.FileWriteSnapshot{Path: "hello.txt", Existed: true, HasSnapshot: true, OldContent: "mid\n", NewContent: "after\nline2\n"})
 	if err := os.WriteFile(target, []byte("after\nline2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

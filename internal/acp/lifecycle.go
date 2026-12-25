@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -87,13 +88,59 @@ func LogDir() string {
 	return filepath.Join(base, "coffin", "logs")
 }
 
+const (
+	maxLogFiles = 20
+	maxLogAge   = 14 * 24 * time.Hour
+)
+
+// pruneOldLogs removes stale Coffin wire logs from dir (>14 days or beyond newest 20).
+func pruneOldLogs(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type logEntry struct {
+		path string
+		mod  time.Time
+	}
+	var logs []logEntry
+	cutoff := time.Now().Add(-maxLogAge)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(p)
+			continue
+		}
+		logs = append(logs, logEntry{path: p, mod: info.ModTime()})
+	}
+	if len(logs) <= maxLogFiles {
+		return
+	}
+	sort.Slice(logs, func(i, j int) bool { return logs[i].mod.After(logs[j].mod) })
+	for _, old := range logs[maxLogFiles:] {
+		_ = os.Remove(old.path)
+	}
+}
+
 // CheckLogWritable non-destructively verifies whether the configured ACP wire
 // log destination (file or directory) is usable and writable.
 func CheckLogWritable() (status string, target string, err error) {
 	envPath := strings.TrimSpace(os.Getenv("COFFIN_LOG"))
 	switch strings.ToLower(envPath) {
-	case "off", "none", "0", "false":
+	case "", "off", "none", "0", "false":
+		if envPath == "" {
+			return "disabled", "opt-in (set COFFIN_LOG=on or file path)", nil
+		}
 		return "disabled", "COFFIN_LOG=" + envPath, nil
+	case "on", "1", "true":
+		envPath = ""
 	}
 	dir := LogDir()
 	target = dir
@@ -159,10 +206,14 @@ func CheckLogWritable() (status string, target string, err error) {
 }
 
 func (c *Client) openLog() error {
+	// Wire logging is strictly opt-in so prompts and file contents are never
+	// written to disk unexpectedly (audit #6). Set COFFIN_LOG=on or a path to enable.
 	envPath := strings.TrimSpace(os.Getenv("COFFIN_LOG"))
 	switch strings.ToLower(envPath) {
-	case "off", "none", "0", "false":
+	case "", "off", "none", "0", "false":
 		return nil
+	case "on", "1", "true":
+		envPath = ""
 	}
 	path := envPath
 	if path == "" {
@@ -173,6 +224,7 @@ func (c *Client) openLog() error {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
+		pruneOldLogs(dir)
 		safe := strings.NewReplacer(" ", "_", "/", "_", ":", "_", ".", "_").Replace(c.AgentName)
 		path = filepath.Join(dir, fmt.Sprintf("%s_%s.log", safe, time.Now().Format("20060102_150405")))
 	}

@@ -33,11 +33,14 @@ const (
 )
 
 // FileWriteSnapshot records pre-write state before fs/write_text_file updates a file.
+// HasSnapshot is false when an existing file could not be read (e.g. >4 MiB or error),
+// preventing /changes revert from overwriting it with empty content.
 type FileWriteSnapshot struct {
-	Path       string
-	Existed    bool
-	OldContent string
-	NewContent string
+	Path        string
+	Existed     bool
+	HasSnapshot bool
+	OldContent  string
+	NewContent  string
 }
 
 // Event is pushed from Client to any frontend (TUI or headless runner).

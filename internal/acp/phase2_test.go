@@ -47,30 +47,47 @@ func TestPhase2TerminalCreatePolicy(t *testing.T) {
 		go c.handleIncoming(rpcMessage{JSONRPC: "2.0", ID: rawID, Method: "terminal/create", Params: params})
 	}
 
+	waitPerm := func(label string) Event {
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case ev := <-c.Events:
+				if ev.Kind == EventPermission {
+					return ev
+				}
+			case <-deadline:
+				t.Fatalf("timeout waiting for %s", label)
+			}
+		}
+	}
+	waitReply := func(label string) rpcMessage {
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case ev := <-c.Events:
+				if ev.Kind == EventPermission {
+					t.Fatalf("unexpected EventPermission while waiting for %s", label)
+				}
+			case r := <-replies:
+				return r
+			case <-deadline:
+				t.Fatalf("timeout waiting for %s", label)
+			}
+		}
+	}
+
 	// 1. Default policy (ask): must emit EventPermission with exact command & cwd; reject blocks execution.
 	sendCreate(1, "-c", "touch "+marker)
-	select {
-	case ev := <-c.Events:
-		if ev.Kind != EventPermission {
-			t.Fatalf("expected EventPermission for terminal/create, got %v", ev.Kind)
-		}
-		if gotCmd, _ := ev.ToolCall.RawInput["command"].(string); !strings.Contains(gotCmd, "touch "+marker) {
-			t.Fatalf("expected exact command in RawInput, got %v", ev.ToolCall.RawInput)
-		}
-		if gotCWD, _ := ev.ToolCall.RawInput["cwd"].(string); gotCWD != root {
-			t.Fatalf("expected exact cwd %q in RawInput, got %q", root, gotCWD)
-		}
-		ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "reject_once"}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected confirmation prompt for terminal/create under default ask policy")
+	ev := waitPerm("prompt 1")
+	if gotCmd, _ := ev.ToolCall.RawInput["command"].(string); !strings.Contains(gotCmd, "touch "+marker) {
+		t.Fatalf("expected exact command in RawInput, got %v", ev.ToolCall.RawInput)
 	}
-	select {
-	case r := <-replies:
-		if r.Error == nil {
-			t.Fatalf("expected RPC error when terminal/create rejected, got %+v", r)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for rejection reply")
+	if gotCWD, _ := ev.ToolCall.RawInput["cwd"].(string); gotCWD != root {
+		t.Fatalf("expected exact cwd %q in RawInput, got %q", root, gotCWD)
+	}
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "reject_once"}
+	if r := waitReply("reply 1"); r.Error == nil {
+		t.Fatalf("expected RPC error when terminal/create rejected, got %+v", r)
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("rejected terminal command must not execute")
@@ -78,57 +95,24 @@ func TestPhase2TerminalCreatePolicy(t *testing.T) {
 
 	// 2. allow_session: runs command AND skips prompt ONLY for the exact same command & cwd.
 	sendCreate(2, "-c", "echo ok > "+marker)
-	select {
-	case ev := <-c.Events:
-		if ev.Kind != EventPermission {
-			t.Fatalf("expected EventPermission, got %v", ev.Kind)
-		}
-		ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_session"}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected confirmation prompt")
-	}
-	select {
-	case r := <-replies:
-		if r.Error != nil {
-			t.Fatalf("expected success after allow_session, got %v", r.Error)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for reply 2")
+	ev = waitPerm("prompt 2")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_session"}
+	if r := waitReply("reply 2"); r.Error != nil {
+		t.Fatalf("expected success after allow_session, got %v", r.Error)
 	}
 
 	// Exact same command must NOT prompt again in this session.
 	sendCreate(3, "-c", "echo ok > "+marker)
-	select {
-	case ev := <-c.Events:
-		if ev.Kind == EventPermission {
-			t.Fatal("did not expect prompt for exact same allowed command")
-		}
-	case r := <-replies:
-		if r.Error != nil {
-			t.Fatalf("expected success on 3rd create, got %v", r.Error)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for reply 3")
+	if r := waitReply("reply 3"); r.Error != nil {
+		t.Fatalf("expected success on 3rd create, got %v", r.Error)
 	}
 
 	// Different command MUST still prompt.
 	sendCreate(4, "-c", "true")
-	select {
-	case ev := <-c.Events:
-		if ev.Kind != EventPermission {
-			t.Fatalf("expected EventPermission for different command, got %v", ev.Kind)
-		}
-		ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_once"}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected confirmation prompt for different command")
-	}
-	select {
-	case r := <-replies:
-		if r.Error != nil {
-			t.Fatalf("expected success after allow_once, got %v", r.Error)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for reply 4")
+	ev = waitPerm("prompt 4")
+	ev.PermReply <- RequestPermissionOutcome{Outcome: "selected", OptionID: "allow_once"}
+	if r := waitReply("reply 4"); r.Error != nil {
+		t.Fatalf("expected success after allow_once, got %v", r.Error)
 	}
 	c.Stop()
 }

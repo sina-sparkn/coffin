@@ -92,9 +92,9 @@ func TestClassifyCommand(t *testing.T) {
 		args []string
 		want DangerLevel
 	}{
-		{"ls", []string{"-la"}, DangerSafe},
-		{"git", []string{"status"}, DangerSafe},
-		{"sh", []string{"-c", "cat README.md"}, DangerSafe},
+		{"ls", []string{"-la"}, DangerCaution},
+		{"git", []string{"status"}, DangerCaution},
+		{"sh", []string{"-c", "cat README.md"}, DangerCaution},
 		{"go", []string{"test", "./..."}, DangerCaution},
 		{"git", []string{"push"}, DangerCaution},
 		{"rm", []string{"-rf", "/tmp/x"}, DangerHigh},

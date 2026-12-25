@@ -296,6 +296,38 @@ func (t Theme) highlightRow(width int, bg, _, defaultFG color.Color, segs ...Row
 	return b.String()
 }
 
+// EscapeControl replaces ASCII control characters (including \r, \x1b, \x07)
+// with visible escaped forms so untrusted text cannot spoof or overwrite terminal
+// lines (audit #4). Set keepNewlines=true for multiline conversation content.
+func EscapeControl(s string, keepNewlines bool) string {
+	if s == "" {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' && keepNewlines:
+			b.WriteRune(r)
+		case r == '\t' && keepNewlines:
+			b.WriteRune(r)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r == 0x1b:
+			b.WriteString(`\x1b`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // FormatCount formats token counts concisely (e.g., 12400 -> "12.4k").
 func FormatCount(n int) string {
 	if n >= 1000000 {

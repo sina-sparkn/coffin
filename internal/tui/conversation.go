@@ -74,12 +74,12 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 	switch b.kind {
 	case blockUser:
 		label := lipgloss.NewStyle().Foreground(t.Accent).Bold(true).Render("you")
-		body := wrapText(b.text, max(12, width-4))
+		body := wrapText(styles.EscapeControl(b.text, true), max(12, width-4))
 		return t.UserBlock.Width(width).Render(label + "\n" + body)
 
 	case blockAgent:
 		label := t.AgentLabel.Render(styles.BrandMark + " assistant")
-		text := strings.TrimRight(b.text, "\n")
+		text := strings.TrimRight(styles.EscapeControl(b.text, true), "\n")
 		if text == "" {
 			return label + "\n" + t.Muted.Render("…")
 		}
@@ -102,14 +102,14 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 		if !showThoughts {
 			return ""
 		}
-		body := wrapText(strings.TrimSpace(b.text), max(12, width-4))
+		body := wrapText(strings.TrimSpace(styles.EscapeControl(b.text, true)), max(12, width-4))
 		return t.ThoughtText.Render("thinking\n" + body)
 
 	case blockTool:
 		return renderToolCall(t, b.toolCall, width, expandTools)
 
 	case blockShell:
-		badge := t.PromptShellIcon.Render() + " " + t.ToolParam.Render(b.cmd)
+		badge := t.PromptShellIcon.Render() + " " + t.ToolParam.Render(styles.EscapeControl(b.cmd, false))
 		switch {
 		case b.shellRunning:
 			badge += " " + t.Badge(styles.BadgeKindInfo, "running")
@@ -127,7 +127,7 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 		if b.shellTruncated {
 			badge += " " + t.Badge(styles.BadgeKindSubtle, "truncated")
 		}
-		out := strings.TrimRight(b.text, "\n")
+		out := strings.TrimRight(styles.EscapeControl(b.text, true), "\n")
 		if out == "" {
 			return t.ShellBlock.Width(width).Render(badge)
 		}
@@ -139,10 +139,10 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 		return t.ShellBlock.Width(width).Render(badge + "\n" + t.Subtle.Render(out))
 
 	case blockError:
-		return t.BadgeError.Render("ERROR") + " " + lipgloss.NewStyle().Foreground(t.Error).Render(wrapText(b.text, max(12, width-8)))
+		return t.BadgeError.Render("ERROR") + " " + lipgloss.NewStyle().Foreground(t.Error).Render(wrapText(styles.EscapeControl(b.text, true), max(12, width-8)))
 
 	default:
-		return t.Muted.Render(wrapText(b.text, max(12, width-2)))
+		return t.Muted.Render(wrapText(styles.EscapeControl(b.text, true), max(12, width-2)))
 	}
 }
 
@@ -159,21 +159,22 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 	default:
 		icon = t.IconPending.Render(styles.ToolPending)
 	}
-	title := tc.Title
+	title := styles.EscapeControl(tc.Title, false)
 	if title == "" {
 		title = "tool call"
 	}
 	header := icon + " " + t.ToolTitle.Render(styles.Truncate(title, max(12, width-20)))
 	if tc.Kind != "" {
-		header += " " + t.Badge(styles.BadgeKindSubtle, tc.Kind)
+		header += " " + t.Badge(styles.BadgeKindSubtle, styles.EscapeControl(tc.Kind, false))
 	}
 	if len(tc.Locations) > 0 {
 		var locs []string
 		for _, l := range tc.Locations {
+			lp := styles.EscapeControl(l.Path, false)
 			if l.Line != nil {
-				locs = append(locs, fmt.Sprintf("%s:%d", l.Path, *l.Line))
+				locs = append(locs, fmt.Sprintf("%s:%d", lp, *l.Line))
 			} else {
-				locs = append(locs, l.Path)
+				locs = append(locs, lp)
 			}
 		}
 		header += " " + t.Muted.Render(styles.Truncate(strings.Join(locs, ", "), max(10, width/2)))
@@ -210,7 +211,7 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 			parts = append(parts, t.ToolBody.Render(diff))
 		case "content":
 			if c.Content != nil && c.Content.Text != "" {
-				txt := strings.TrimSpace(c.Content.Text)
+				txt := strings.TrimSpace(styles.EscapeControl(c.Content.Text, true))
 				if !expanded {
 					txt = truncateRunes(txt, bodyLimit, "\n… (truncated)")
 				} else {
@@ -219,7 +220,7 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 				parts = append(parts, t.ToolBody.Render(txt))
 			}
 		case "terminal":
-			parts = append(parts, t.ToolBody.Render(t.Muted.Render("terminal: "+c.TerminalID)))
+			parts = append(parts, t.ToolBody.Render(t.Muted.Render("terminal: "+styles.EscapeControl(c.TerminalID, false))))
 		}
 	}
 	return card.Render(strings.Join(parts, "\n"))
