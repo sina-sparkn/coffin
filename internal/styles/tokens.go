@@ -14,10 +14,10 @@ const (
 	SpaceMD   = 3
 )
 
-// Glyphs shared across Coffin's UI (safe Unicode, no raw ANSI hacks).
+// Glyphs shared across Coffin's UI (narrow-safe Unicode defaults, ASCII fallback).
 const (
 	BrandMark    = "◆"
-	ToolPending  = "●"
+	ToolPending  = "◦"
 	ToolSuccess  = "✓"
 	ToolError    = "×"
 	HeaderDiag   = "╱"
@@ -25,15 +25,114 @@ const (
 	BorderThin   = "│"
 	SectionRule  = "─"
 	TodoDone     = "✓"
-	TodoPending  = "•"
-	TodoProgress = "→"
+	TodoPending  = "◦"
+	TodoProgress = "▸"
 	Pointer      = "▸"
-	DotReady     = "●"
-	DotMissing   = "·"
+	DotReady     = "◉"
+	DotMissing   = "◦"
 	DotBusy      = "◐"
 	DotAsk       = "?"
 	DotExit      = "×"
+	Ellipsis     = "…"
+	SepDot       = "⋅"
 )
+
+// BrailleFrames are the calm 10-frame Braille spinner sequence (~80ms/frame).
+var BrailleFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+// ASCIISpinnerFrames are the ASCII fallback spinner sequence.
+var ASCIISpinnerFrames = []string{"|", "/", "-", "\\"}
+
+// Glyphs holds the active symbol set (Unicode or ASCII fallback).
+type Glyphs struct {
+	Brand        string
+	ToolPending  string
+	ToolSuccess  string
+	ToolError    string
+	BorderThick  string
+	BorderThin   string
+	SectionRule  string
+	TodoDone     string
+	TodoPending  string
+	TodoProgress string
+	Pointer      string
+	DotReady     string
+	DotMissing   string
+	DotAsk       string
+	DotExit      string
+	Ellipsis     string
+	Sep          string
+	Spinner      []string
+	ScrollThumb  string
+	ScrollTrack  string
+	BarFull      string
+	BarEmpty     string
+	ParentDir    string
+	DirPrefix    string
+	FilePrefix   string
+}
+
+// UnicodeGlyphs returns narrow-class Unicode symbols safe across terminals.
+func UnicodeGlyphs() Glyphs {
+	return Glyphs{
+		Brand:        BrandMark,
+		ToolPending:  ToolPending,
+		ToolSuccess:  ToolSuccess,
+		ToolError:    ToolError,
+		BorderThick:  BorderThick,
+		BorderThin:   BorderThin,
+		SectionRule:  SectionRule,
+		TodoDone:     TodoDone,
+		TodoPending:  TodoPending,
+		TodoProgress: TodoProgress,
+		Pointer:      Pointer,
+		DotReady:     DotReady,
+		DotMissing:   DotMissing,
+		DotAsk:       DotAsk,
+		DotExit:      DotExit,
+		Ellipsis:     Ellipsis,
+		Sep:          SepDot,
+		Spinner:      BrailleFrames,
+		ScrollThumb:  "┃",
+		ScrollTrack:  "│",
+		BarFull:      "█",
+		BarEmpty:     "░",
+		ParentDir:    "↑",
+		DirPrefix:    "▸",
+		FilePrefix:   " ",
+	}
+}
+
+// ASCIIGlyphs returns pure 7-bit ASCII symbols for legacy/dumb/non-UTF-8 terminals.
+func ASCIIGlyphs() Glyphs {
+	return Glyphs{
+		Brand:        "*",
+		ToolPending:  "o",
+		ToolSuccess:  "+",
+		ToolError:    "x",
+		BorderThick:  "|",
+		BorderThin:   "|",
+		SectionRule:  "-",
+		TodoDone:     "+",
+		TodoPending:  "-",
+		TodoProgress: ">",
+		Pointer:      ">",
+		DotReady:     "*",
+		DotMissing:   ".",
+		DotAsk:       "?",
+		DotExit:      "x",
+		Ellipsis:     "...",
+		Sep:          "|",
+		Spinner:      ASCIISpinnerFrames,
+		ScrollThumb:  "#",
+		ScrollTrack:  "|",
+		BarFull:      "#",
+		BarEmpty:     "-",
+		ParentDir:    "^",
+		DirPrefix:    "+",
+		FilePrefix:   " ",
+	}
+}
 
 // Semantic color tokens grounded strictly in Charmtone.
 type Palette struct {
@@ -89,9 +188,9 @@ func DefaultPalette() Palette {
 		Border:       tone.Charple,
 		BorderMuted:  tone.Iron,
 		ShellAccent:  tone.Malibu,
-		DiffAddFg:    tone.Gator,
+		DiffAddFg:    tone.Bok,
 		DiffAddBase:  tone.Pickle,
-		DiffDelFg:    tone.Steak,
+		DiffDelFg:    tone.Salmon,
 		DiffDelBase:  tone.Pom,
 	}
 }

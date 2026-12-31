@@ -51,13 +51,13 @@ func (t Theme) SectionHeader(title string, width int) string {
 	head := t.SectionTitle.Render(title)
 	hw := lipgloss.Width(head)
 	if width <= hw+2 {
-		return Truncate(title, width)
+		return t.Truncate(title, width)
 	}
-	return head + " " + t.SectionLine.Render(strings.Repeat(SectionRule, width-hw-1))
+	return head + " " + t.SectionLine.Render(strings.Repeat(t.Glyphs.SectionRule, width-hw-1))
 }
 
-// DialogTitleBar renders a Crush-style modal title followed by a diagonal
-// slash rule (╱╱╱) filling flush to width, with optional right-aligned info.
+// DialogTitleBar renders a calm modal title with a clean horizontal rule
+// filling flush to width and optional right-aligned info.
 func (t Theme) DialogTitleBar(title string, width int, info ...string) string {
 	if width <= 0 {
 		return ""
@@ -68,21 +68,21 @@ func (t Theme) DialogTitleBar(title string, width int, info ...string) string {
 	}
 	tailW := lipgloss.Width(tail)
 	avail := max(4, width-tailW)
-	titleStr := Truncate(title, avail)
+	titleStr := t.Truncate(title, avail)
 	styledTitle := lipgloss.NewStyle().Foreground(t.Primary).Bold(true).Render(titleStr)
 	rem := avail - lipgloss.Width(titleStr) - 1
 	if rem <= 0 {
 		return styledTitle + tail
 	}
-	slashStyle := lipgloss.NewStyle().Foreground(t.Primary)
+	ruleStyle := lipgloss.NewStyle().Foreground(t.Palette.BorderMuted)
 	if t.NoColor {
-		slashStyle = lipgloss.NewStyle()
+		ruleStyle = lipgloss.NewStyle()
 	}
-	return styledTitle + " " + slashStyle.Render(strings.Repeat(HeaderDiag, rem)) + tail
+	return styledTitle + " " + ruleStyle.Render(strings.Repeat(t.Glyphs.SectionRule, rem)) + tail
 }
 
-// PanelHeader renders a unified panel title rule: diagonal slashes (╱╱╱) when
-// focused and a calm horizontal rule (─) when unfocused.
+// PanelHeader renders a unified panel title rule: bold primary rule when
+// focused and a calm muted rule when unfocused.
 func (t Theme) PanelHeader(title string, width int, focused bool, info ...string) string {
 	if focused {
 		return t.DialogTitleBar(title, width, info...)
@@ -95,7 +95,7 @@ func (t Theme) PanelHeader(title string, width int, focused bool, info ...string
 	return t.SectionHeader(title, width)
 }
 
-// Card renders a rounded Gum-style card with optional title, badge, and focus ring.
+// Card renders a bordered card with optional title, badge, and focus ring.
 func (t Theme) Card(title, badge, body string, width int, focused bool) string {
 	if width < 8 {
 		width = 8
@@ -105,7 +105,7 @@ func (t Theme) Card(title, badge, body string, width int, focused bool) string {
 		borderColor = t.Palette.Focus
 	}
 	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
+		Border(t.Box).
 		BorderForeground(borderColor).
 		Padding(0, SpaceSM).
 		Width(width)
@@ -138,7 +138,7 @@ func (t Theme) Panel(title, body string, width, height int, focused bool) string
 		borderColor = t.Palette.Focus
 	}
 	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
+		Border(t.Box).
 		BorderForeground(borderColor).
 		Padding(0, SpaceXS).
 		Width(width).
@@ -149,11 +149,12 @@ func (t Theme) Panel(title, body string, width, height int, focused bool) string
 	return box.Render(title + "\n" + body)
 }
 
-// EmptyState renders a calm, informative empty view with optional shortcut hints.
+// EmptyState renders a calm, borderless empty view with generous whitespace
+// so it never introduces nested boxes next to sidebars or composers.
 func (t Theme) EmptyState(title, subtitle string, hints []string, width int) string {
 	inner := max(16, min(68, width-4))
 	var lines []string
-	lines = append(lines, t.Gradient(BrandMark+" "+title))
+	lines = append(lines, t.Gradient(t.Glyphs.Brand+" "+title))
 	if subtitle != "" {
 		lines = append(lines, "")
 		lines = append(lines, t.Subtle.Render(subtitle))
@@ -164,32 +165,32 @@ func (t Theme) EmptyState(title, subtitle string, hints []string, width int) str
 			lines = append(lines, "  "+h)
 		}
 	}
-	return t.Card("", "", strings.Join(lines, "\n"), inner, false)
+	return lipgloss.NewStyle().Padding(1, 2).Width(min(inner+4, max(16, width))).Render(strings.Join(lines, "\n"))
 }
 
 // Toast renders a compact status/notification pill constrained to width.
 func (t Theme) Toast(kind BadgeKind, msg string, width int) string {
 	maxW := max(8, width-2)
-	return t.Badge(kind, Truncate(msg, maxW))
+	return t.Badge(kind, t.Truncate(msg, maxW))
 }
 
-// StatusDot renders a semantic state indicator dot.
+// StatusDot renders a semantic state indicator glyph.
 func (t Theme) StatusDot(state string) string {
 	switch state {
 	case "ready", "idle", "ok", "completed":
-		return t.IconSuccess.Render(DotReady)
+		return t.IconSuccess.Render(t.Glyphs.DotReady)
 	case "busy", "connecting", "loading":
-		return lipgloss.NewStyle().Foreground(t.Secondary).Render(DotReady)
+		return lipgloss.NewStyle().Foreground(t.Secondary).Render(t.Glyphs.DotReady)
 	case "asking", "warning":
-		return lipgloss.NewStyle().Foreground(t.Warning).Bold(true).Render(DotAsk)
+		return lipgloss.NewStyle().Foreground(t.Warning).Bold(true).Render(t.Glyphs.DotAsk)
 	case "error", "exited", "failed":
-		return t.IconError.Render(DotExit)
+		return t.IconError.Render(t.Glyphs.DotExit)
 	default:
-		return t.Muted.Render(DotMissing)
+		return t.Muted.Render(t.Glyphs.DotMissing)
 	}
 }
 
-// ProgressBar renders a compact horizontal fill bar using Charmtone cells.
+// ProgressBar renders a compact horizontal fill bar using Charmtone cells or ASCII fallback.
 func (t Theme) ProgressBar(used, size, width int) string {
 	if size <= 0 || width < 4 {
 		return ""
@@ -212,11 +213,11 @@ func (t Theme) ProgressBar(used, size, width int) string {
 	case ratio >= 0.65:
 		fillColor = t.Warning
 	}
-	if t.NoColor {
+	if t.NoColor || t.ASCII {
 		return strings.Repeat("#", filled) + strings.Repeat("-", width-filled)
 	}
-	bar := lipgloss.NewStyle().Foreground(fillColor).Render(strings.Repeat("█", filled))
-	rest := lipgloss.NewStyle().Foreground(t.BgElevated).Render(strings.Repeat("░", width-filled))
+	bar := lipgloss.NewStyle().Foreground(fillColor).Render(strings.Repeat(t.Glyphs.BarFull, filled))
+	rest := lipgloss.NewStyle().Foreground(t.BgElevated).Render(strings.Repeat(t.Glyphs.BarEmpty, width-filled))
 	return bar + rest
 }
 
@@ -225,7 +226,7 @@ func (t Theme) ConfirmPills(labels []string, selected int, stylesFor func(i int)
 	var pills []string
 	for i, lbl := range labels {
 		if i == selected {
-			pills = append(pills, t.Badge(stylesFor(i), Pointer+" "+lbl))
+			pills = append(pills, t.Badge(stylesFor(i), t.Glyphs.Pointer+" "+lbl))
 		} else {
 			pills = append(pills, t.Badge(BadgeKindSubtle, lbl))
 		}
@@ -259,25 +260,26 @@ func (t Theme) highlightRow(width int, bg, _, defaultFG color.Color, segs ...Row
 	}
 	if t.NoColor {
 		var plain strings.Builder
-		plain.WriteString(Pointer + " ")
+		plain.WriteString(t.Glyphs.Pointer + " ")
 		for _, s := range segs {
 			plain.WriteString(s.Text)
 		}
-		txt := Truncate(plain.String(), width)
+		txt := t.Truncate(plain.String(), width)
 		pad := max(0, width-lipgloss.Width(txt))
 		return lipgloss.NewStyle().Reverse(true).Bold(true).Render(txt + strings.Repeat(" ", pad))
 	}
 
 	var b strings.Builder
+	// Match the 2-cell left gutter used by unselected rows so highlight never shifts text left.
 	padStyle := lipgloss.NewStyle().Background(bg).Foreground(defaultFG)
-	b.WriteString(padStyle.Render(" "))
-	used := 1
+	b.WriteString(padStyle.Render("  "))
+	used := 2
 
 	for _, s := range segs {
 		if s.Text == "" || used >= width {
 			continue
 		}
-		txt := Truncate(s.Text, width-used)
+		txt := t.Truncate(s.Text, width-used)
 		// Force high-contrast defaultFG on solid Primary/Destructive fills so
 		// dark or low-contrast foreground hints never disappear inside the bar.
 		st := lipgloss.NewStyle().Background(bg).Foreground(defaultFG)
@@ -366,8 +368,8 @@ func (t Theme) RenderScrollbar(total, visible, offset, height int) []string {
 		thumbSt = lipgloss.NewStyle()
 		trackSt = lipgloss.NewStyle()
 	}
-	thumbChar := "┃"
-	trackChar := "│"
+	thumbChar := t.Glyphs.ScrollThumb
+	trackChar := t.Glyphs.ScrollTrack
 	if t.NoColor {
 		thumbChar = "#"
 		trackChar = "|"

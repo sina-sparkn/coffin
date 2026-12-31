@@ -123,6 +123,7 @@ func TestLauncherCtrlNAndHistoryRecall(t *testing.T) {
 }
 
 func TestDirFinderNavigationAndHelpShortcut(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()
 	alpha := filepath.Join(root, "alpha")
@@ -156,8 +157,20 @@ func TestDirFinderNavigationAndHelpShortcut(t *testing.T) {
 	if !strings.Contains(view, "FILES") || !strings.Contains(view, "alpha") || !strings.Contains(view, "beta") || !strings.Contains(view, "main.go") {
 		t.Fatalf("expected left file & directory finder in launcher view:\n%s", view)
 	}
-	if !strings.Contains(view, defaultDirGlyph) || !strings.Contains(view, fileExtIcons[".go"].glyph) {
-		t.Fatalf("expected terminal-icons folder and Go glyphs in finder view:\n%s", view)
+	// Default unicode mode avoids Nerd Font PUA glyphs (no tofu boxes).
+	if strings.Contains(view, defaultDirGlyph) || strings.Contains(view, fileExtIcons[".go"].glyph) {
+		t.Fatalf("expected Nerd Font glyphs opt-in, not enabled by default:\n%s", view)
+	}
+	// Opt-in nerd mode renders devblackops glyphs.
+	nerdCfg := m.cfg
+	nerdCfg.Icons = "nerd"
+	mNerd := New(Options{CWD: root, Config: &nerdCfg})
+	mNerd.width = 110
+	mNerd.height = 30
+	mNerd.dirs.open = true
+	nerdView := mNerd.View().Content
+	if !strings.Contains(nerdView, defaultDirGlyph) || !strings.Contains(nerdView, fileExtIcons[".go"].glyph) {
+		t.Fatalf("expected opt-in nerd icon mode to render folder and Go glyphs:\n%s", nerdView)
 	}
 	if strings.Contains(view, ".git") {
 		t.Fatalf("expected .git hidden from directory finder")

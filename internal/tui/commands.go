@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"coffin/internal/config"
 	"coffin/internal/styles"
 )
 
@@ -324,6 +325,31 @@ func commandRegistry() []commandSpec {
 			},
 		},
 		{
+			name:      "theme",
+			title:     "Switch Theme",
+			desc:      "Preview and choose a CLI/TUI color theme",
+			hint:      "[name]",
+			argRule:   argOptional,
+			key:       "/theme",
+			inPalette: true,
+			paletteID: "theme",
+			run: func(m Model, _ *session, arg string) (tea.Model, tea.Cmd, bool) {
+				if arg == "" {
+					return m, m.openThemePicker(), true
+				}
+				name := strings.ToLower(strings.TrimSpace(arg))
+				if !styles.IsValidTheme(name) {
+					return m, m.setNoticeKind(styles.BadgeKindError, "unknown theme: "+name+" (try: "+strings.Join(styles.ThemeNames(), ", ")+")"), true
+				}
+				m.cfg.Theme = name
+				m.rebuildTheme()
+				if err := config.Save("", m.cfg); err != nil {
+					return m, m.setNoticeKind(styles.BadgeKindError, "save config failed: "+err.Error()), true
+				}
+				return m, m.setNoticeKind(styles.BadgeKindSuccess, "theme: "+name), true
+			},
+		},
+		{
 			name:      "settings",
 			title:     "Settings",
 			desc:      "Edit theme, terminal policy, transcripts, notifications",
@@ -342,12 +368,8 @@ func commandRegistry() []commandSpec {
 			key:       "ctrl+o",
 			inPalette: true,
 			paletteID: "tools",
-			run: func(m Model, s *session, _ string) (tea.Model, tea.Cmd, bool) {
-				m.expandTools = !m.expandTools
-				if s != nil {
-					m.refreshViewport(s)
-				}
-				return m, m.setNoticeKind(styles.BadgeKindInfo, fmt.Sprintf("tool details expanded: %v", m.expandTools)), true
+			run: func(m Model, _ *session, _ string) (tea.Model, tea.Cmd, bool) {
+				return m, m.toggleExpandTools(), true
 			},
 		},
 		{
@@ -404,6 +426,19 @@ func commandRegistry() []commandSpec {
 			},
 		},
 		{
+			name:      "notices",
+			title:     "Message Log",
+			desc:      "View recent status messages, warnings, and errors",
+			key:       "/notices",
+			inPalette: true,
+			paletteID: "notices",
+			run: func(m Model, _ *session, _ string) (tea.Model, tea.Cmd, bool) {
+				m.noticeScroll = 0
+				m.overlay = overlayNotices
+				return m, nil, true
+			},
+		},
+		{
 			name:  "clear",
 			title: "Clear View",
 			desc:  "Clear local conversation view",
@@ -420,6 +455,20 @@ func commandRegistry() []commandSpec {
 			run: func(m Model, _ *session, _ string) (tea.Model, tea.Cmd, bool) {
 				nm, cmd := m.closeActiveSession()
 				return nm, cmd, true
+			},
+		},
+		{
+			name:      "guide",
+			title:     "Setup Guide",
+			desc:      "Replay the first-time setup and quick tour",
+			inPalette: true,
+			paletteID: "guide",
+			run: func(m Model, _ *session, _ string) (tea.Model, tea.Cmd, bool) {
+				m.onboard = newOnboardingState(m.cfg.Theme)
+				m.dirs.focused = false
+				m.input.Blur()
+				m.mode = modeOnboarding
+				return m, nil, true
 			},
 		},
 		{

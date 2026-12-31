@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"coffin/internal/styles"
 )
 
 // NotificationConfig controls attention signals for background tabs and permissions.
@@ -32,9 +34,13 @@ type KeybindingConfig struct {
 type Config struct {
 	DefaultAgent    string             `json:"default_agent"`
 	Theme           string             `json:"theme"`           // auto, dark, light, high-contrast
+	Icons           string             `json:"icons"`           // unicode, nerd, ascii
 	TerminalPolicy  string             `json:"terminal_policy"` // ask, session, always
 	SaveTranscripts *bool              `json:"save_transcripts,omitempty"`
+	Mouse           *bool              `json:"mouse,omitempty"`
+	ReducedMotion   bool               `json:"reduced_motion"`
 	SidebarOpen     bool               `json:"sidebar_open"`
+	Onboarded       bool               `json:"onboarded,omitempty"`
 	Notifications   NotificationConfig `json:"notifications"`
 	Keybindings     KeybindingConfig   `json:"keybindings"`
 }
@@ -44,13 +50,22 @@ func (c Config) TranscriptsEnabled() bool {
 	return c.SaveTranscripts == nil || *c.SaveTranscripts
 }
 
+// MouseEnabled reports whether TUI mouse capture is enabled (defaults to true).
+func (c Config) MouseEnabled() bool {
+	return c.Mouse == nil || *c.Mouse
+}
+
 // Default returns Coffin's built-in defaults.
 func Default() Config {
 	save := true
+	mouse := true
 	return Config{
 		Theme:           "auto",
+		Icons:           "unicode",
 		TerminalPolicy:  "ask",
 		SaveTranscripts: &save,
+		Mouse:           &mouse,
+		ReducedMotion:   false,
 		SidebarOpen:     false,
 		Notifications: NotificationConfig{
 			Bell:    true,
@@ -111,12 +126,19 @@ func (c *Config) fillDefaults() {
 	if strings.TrimSpace(c.Theme) == "" {
 		c.Theme = def.Theme
 	}
+	if strings.TrimSpace(c.Icons) == "" {
+		c.Icons = def.Icons
+	}
 	if strings.TrimSpace(c.TerminalPolicy) == "" {
 		c.TerminalPolicy = def.TerminalPolicy
 	}
 	if c.SaveTranscripts == nil {
 		save := true
 		c.SaveTranscripts = &save
+	}
+	if c.Mouse == nil {
+		mouse := true
+		c.Mouse = &mouse
 	}
 	kb := &c.Keybindings
 	dk := def.Keybindings
@@ -148,10 +170,13 @@ func (c *Config) fillDefaults() {
 
 // Validate checks configuration values.
 func (c Config) Validate() error {
-	switch strings.ToLower(strings.TrimSpace(c.Theme)) {
-	case "auto", "dark", "light", "high-contrast":
+	if !styles.IsValidTheme(c.Theme) {
+		return fmt.Errorf("unknown theme %q (expected one of: %s)", c.Theme, strings.Join(styles.ThemeNames(), ", "))
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Icons)) {
+	case "", "unicode", "nerd", "ascii":
 	default:
-		return fmt.Errorf("unknown theme %q (expected auto, dark, light, or high-contrast)", c.Theme)
+		return fmt.Errorf("unknown icons mode %q (expected unicode, nerd, or ascii)", c.Icons)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.TerminalPolicy)) {
 	case "", "ask", "session", "always":

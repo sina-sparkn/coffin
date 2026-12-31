@@ -32,16 +32,20 @@ func PickFarewell() string {
 }
 
 // RenderExitBanner renders a Crush-inspired Coffin banner with diagonal slash
-// rules, the half-block wordmark, version, and a random farewell message.
+// rules (ASCII '-' fallback), the half-block wordmark, version, and a random farewell message.
 func RenderExitBanner(t styles.Theme, version, message string) string {
 	const barW = 33
 	slashSt := lipgloss.NewStyle().Foreground(t.Primary)
+	ruleChar := styles.HeaderDiag
+	if t.ASCII {
+		ruleChar = "-"
+	}
 	if t.NoColor {
 		slashSt = lipgloss.NewStyle()
 	}
-	bar := slashSt.Render(strings.Repeat(styles.HeaderDiag, barW))
+	bar := slashSt.Render(strings.Repeat(ruleChar, barW))
 
-	brand := t.HeaderCharm.Render(styles.BrandMark + " Coffin")
+	brand := t.HeaderCharm.Render(t.Glyphs.Brand + " Coffin")
 	ver := t.Muted.Render("v" + version)
 	gap := max(1, barW-lipgloss.Width(brand)-lipgloss.Width(ver))
 	metaRow := brand + strings.Repeat(" ", gap) + ver

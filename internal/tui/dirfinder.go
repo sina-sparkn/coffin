@@ -30,7 +30,7 @@ type dirFinder struct {
 
 func newDirFinder(t styles.Theme, cwd string) dirFinder {
 	fi := textinput.New()
-	fi.Placeholder = "filter…"
+	fi.Placeholder = "filter" + t.Glyphs.Ellipsis
 	fi.Prompt = "/ "
 	fi.SetStyles(t.TextInputStyles())
 	df := dirFinder{
@@ -134,11 +134,11 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 		borderColor = t.Primary
 	}
 	boxStyle := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
+		Border(t.Box).
 		BorderForeground(borderColor).
 		Padding(0, 1)
 
-	dirChip := t.DirChip.Render(styles.Truncate(prettyDir(d.browse), max(4, inner-2)))
+	dirChip := t.DirChip.Render(t.Truncate(prettyDir(d.browse), max(4, inner-2)))
 	d.filter.SetWidth(max(6, inner-2))
 
 	var lines []string
@@ -159,9 +159,9 @@ func (d *dirFinder) view(t styles.Theme, activeCWD string, width, height int) st
 		icon, iconStyle := entryIcon(t, e)
 		mark := ""
 		if e.isDir && e.name != ".." && filepath.Join(d.browse, e.name) == activeCWD {
-			mark = " ✓"
+			mark = " " + t.Glyphs.ToolSuccess
 		}
-		nameText := styles.Truncate(e.name+mark, max(4, inner-5))
+		nameText := t.Truncate(e.name+mark, max(4, inner-5))
 		if d.focused && i == d.cursor {
 			rowLines = append(rowLines, t.SelectedRow(max(4, inner-1),
 				styles.RowSeg{Text: icon + " ", FG: iconStyle.GetForeground()},

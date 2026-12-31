@@ -59,7 +59,7 @@ func (m *Model) handleCompletionClick(x, y int) (tea.Cmd, bool) {
 	// Ignore border top, header row, and blank spacer row inside popup.
 	rowIdx := y - (popTop + 3)
 	if m.slActive && len(m.slMatches) > 0 {
-		boxW := min(m.chatWidth(), 84)
+		boxW := min(m.chatWidth(), 92)
 		if x >= m.dirWidth()+boxW+2 {
 			return nil, false
 		}
@@ -200,6 +200,46 @@ func (m *Model) openThinkingPicker(s *session) tea.Cmd {
 	}
 	m.overlay = overlayPicker
 	return nil
+}
+
+func (m *Model) openThemePicker() tea.Cmd {
+	cat := styles.ThemeCatalog()
+	opts := make([]pickerOption, 0, len(cat))
+	cursor := 0
+	for i, info := range cat {
+		cur := strings.EqualFold(info.Name, m.cfg.Theme)
+		if cur {
+			cursor = i
+		}
+		opts = append(opts, pickerOption{
+			id:      info.Name,
+			name:    info.Label,
+			desc:    info.Description,
+			current: cur,
+		})
+	}
+	m.pickerKind = pickerTheme
+	m.pickerPrevTheme = m.cfg.Theme
+	m.pickerSubtitle = "Live preview — enter saves default theme, esc reverts"
+	m.pickerLoading = false
+	m.pickerErr = ""
+	m.pickerAll = opts
+	m.pickerFilter.SetValue("")
+	m.pickerFilter.Focus()
+	m.filterPicker()
+	if cursor < len(m.pickerMatches) {
+		m.pickerCursor = cursor
+	}
+	m.overlay = overlayPicker
+	return nil
+}
+
+func (m *Model) previewSelectedTheme() {
+	if m.pickerKind != pickerTheme || len(m.pickerMatches) == 0 || m.pickerCursor >= len(m.pickerMatches) {
+		return
+	}
+	m.cfg.Theme = m.pickerMatches[m.pickerCursor].id
+	m.rebuildTheme()
 }
 
 func (m *Model) openRenamePicker(s *session) tea.Cmd {
@@ -355,9 +395,15 @@ func (m Model) handlePickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		kind := m.pickerKind
 		rawText := m.unknownCmdText
+		prevTheme := m.pickerPrevTheme
 		m.overlay = overlayNone
 		m.pickerKind = pickerNone
+		m.pickerPrevTheme = ""
 		m.unknownCmdText = ""
+		if kind == pickerTheme && prevTheme != "" && m.cfg.Theme != prevTheme {
+			m.cfg.Theme = prevTheme
+			m.rebuildTheme()
+		}
 		if kind == pickerUnknownCmd && rawText != "" {
 			m.input.SetValue(rawText)
 			m.input.CursorEnd()
@@ -366,18 +412,22 @@ func (m Model) handlePickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "up", "ctrl+p":
 		if m.pickerCursor > 0 {
 			m.pickerCursor--
+			m.previewSelectedTheme()
 		}
 		return m, nil
 	case "down", "ctrl+n":
 		if m.pickerCursor < len(m.pickerMatches)-1 {
 			m.pickerCursor++
+			m.previewSelectedTheme()
 		}
 		return m, nil
 	case "pgup":
 		m.pickerCursor = max(0, m.pickerCursor-8)
+		m.previewSelectedTheme()
 		return m, nil
 	case "pgdown":
 		m.pickerCursor = clampIndex(m.pickerCursor+8, len(m.pickerMatches))
+		m.previewSelectedTheme()
 		return m, nil
 	case "enter":
 		if len(m.pickerMatches) == 0 || m.pickerCursor >= len(m.pickerMatches) {
@@ -388,7 +438,11 @@ func (m Model) handlePickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		rawText := m.unknownCmdText
 		m.overlay = overlayNone
 		m.pickerKind = pickerNone
+		m.pickerPrevTheme = ""
 		m.unknownCmdText = ""
+		if kind == pickerTheme {
+			return m.submitInput("/theme " + sel.id)
+		}
 		if kind == pickerUnknownCmd {
 			if sel.id == "send" && rawText != "" {
 				return m.submitInputWithOpts(rawText, true)
@@ -434,5 +488,6 @@ func (m Model) handlePickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.pickerFilter, cmd = m.pickerFilter.Update(msg)
 	m.filterPicker()
+	m.previewSelectedTheme()
 	return m, cmd
 }

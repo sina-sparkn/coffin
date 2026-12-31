@@ -20,11 +20,24 @@ import (
 // permGrace is how long a new permission dialog ignores approval keys.
 const permGrace = 500 * time.Millisecond
 
+// Minimum usable terminal dimensions for the responsive single-pane layout.
+const (
+	minTermWidth  = 50
+	minTermHeight = 14
+)
+
+type noticeEntry struct {
+	at   time.Time
+	kind styles.BadgeKind
+	text string
+}
+
 type viewMode int
 
 const (
 	modeLauncher viewMode = iota
 	modeChat
+	modeOnboarding
 )
 
 type overlayKind int
@@ -40,6 +53,7 @@ const (
 	overlayHelp
 	overlayDoctor
 	overlaySettings
+	overlayNotices
 	overlayQuit
 )
 
@@ -52,6 +66,7 @@ const (
 	pickerThinking
 	pickerRename
 	pickerResume
+	pickerTheme
 	pickerUnknownCmd
 )
 
@@ -80,6 +95,12 @@ const (
 	stateExited
 )
 
+type attachment struct {
+	relPath  string
+	mimeType string
+	size     int64
+}
+
 type session struct {
 	id                  int
 	agent               agents.Agent
@@ -107,6 +128,7 @@ type session struct {
 	changes             map[string]*fileChange
 	changeOrder         []string
 	queue               []string
+	attachments         []attachment
 	unread              bool
 	streaming           bool
 	thinking            bool
@@ -200,6 +222,9 @@ type paletteAction struct {
 type Model struct {
 	cfg             config.Config
 	theme           styles.Theme
+	ascii           bool
+	termIsDark      *bool
+	keyDisambig     bool
 	cwd             string
 	branch          string
 	db              *store.DB
@@ -218,6 +243,8 @@ type Model struct {
 	notice          string
 	noticeKind      styles.BadgeKind
 	noticeSeq       int
+	notices         []noticeEntry
+	noticeScroll    int
 	md              *glamour.TermRenderer
 	mdWidth         int
 	spin            spinner.Model
@@ -226,6 +253,9 @@ type Model struct {
 
 	// Left directory finder
 	dirs dirFinder
+
+	// First-run onboarding wizard
+	onboard onboardingState
 
 	// Launcher state
 	catalog           []agents.Agent
@@ -275,15 +305,16 @@ type Model struct {
 	paletteCursor  int
 
 	// Interactive picker overlay (/model, /mode, /resume, unknown /cmd)
-	pickerKind     pickerKind
-	pickerSubtitle string
-	pickerLoading  bool
-	pickerErr      string
-	pickerFilter   textinput.Model
-	pickerAll      []pickerOption
-	pickerMatches  []pickerOption
-	pickerCursor   int
-	unknownCmdText string
+	pickerKind      pickerKind
+	pickerSubtitle  string
+	pickerLoading   bool
+	pickerErr       string
+	pickerFilter    textinput.Model
+	pickerAll       []pickerOption
+	pickerMatches   []pickerOption
+	pickerCursor    int
+	pickerPrevTheme string
+	unknownCmdText  string
 
 	// Changes panel overlay
 	changesCursor     int
@@ -325,4 +356,6 @@ type Options struct {
 	Config       *config.Config
 	InitialAgent *agents.Agent
 	Notice       string
+	ASCII        bool
+	Onboarding   bool
 }

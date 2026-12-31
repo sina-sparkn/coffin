@@ -435,34 +435,57 @@ var fileExtIcons = map[string]terminalIcon{
 	"rakefile":              {glyph: "\uf43b", color: ""},
 }
 
-// entryIcon resolves a directory or file entry to its devblackops/terminal-icons
-// Nerd Font glyph and color (falling back to Charmtone tokens when uncolored).
+// entryIcon resolves a directory or file entry according to the theme's icon mode:
+// "unicode" (default, narrow-safe symbols, no Nerd Font required),
+// "nerd" (opt-in devblackops/terminal-icons glyphs), or "ascii" (7-bit fallback).
+// Always honors NO_COLOR without leaking hardcoded hex colors.
 func entryIcon(t styles.Theme, e dirEntry) (string, lipgloss.Style) {
 	if e.name == ".." {
-		return parentDirGlyph, t.Muted
+		return t.Glyphs.ParentDir, t.Muted
 	}
-	lower := strings.ToLower(e.name)
-	if e.isDir {
-		if ic, ok := wellKnownDirIcons[lower]; ok {
-			if ic.color != "" {
-				return ic.glyph, lipgloss.NewStyle().Foreground(lipgloss.Color(ic.color))
+	if t.ASCII || strings.EqualFold(t.Icons, "ascii") {
+		if e.isDir {
+			if t.NoColor {
+				return "+", lipgloss.NewStyle()
 			}
-			return ic.glyph, lipgloss.NewStyle().Foreground(t.Primary)
+			return "+", lipgloss.NewStyle().Foreground(t.Primary)
 		}
-		return defaultDirGlyph, lipgloss.NewStyle().Foreground(t.Primary)
+		return "-", t.Muted
+	}
+	if !strings.EqualFold(t.Icons, "nerd") {
+		if e.isDir {
+			if t.NoColor {
+				return t.Glyphs.DirPrefix, lipgloss.NewStyle()
+			}
+			return t.Glyphs.DirPrefix, lipgloss.NewStyle().Foreground(t.Primary)
+		}
+		return "⋅", t.Muted
+	}
+
+	// Opt-in Nerd Font mode.
+	lower := strings.ToLower(e.name)
+	colorStyle := func(hex string, fallback lipgloss.Style) lipgloss.Style {
+		if t.NoColor || hex == "" {
+			return fallback
+		}
+		return lipgloss.NewStyle().Foreground(lipgloss.Color(hex))
+	}
+	if e.isDir {
+		fallback := lipgloss.NewStyle().Foreground(t.Primary)
+		if t.NoColor {
+			fallback = lipgloss.NewStyle()
+		}
+		if ic, ok := wellKnownDirIcons[lower]; ok {
+			return ic.glyph, colorStyle(ic.color, fallback)
+		}
+		return defaultDirGlyph, fallback
 	}
 	if ic, ok := wellKnownFileIcons[lower]; ok {
-		if ic.color != "" {
-			return ic.glyph, lipgloss.NewStyle().Foreground(lipgloss.Color(ic.color))
-		}
-		return ic.glyph, t.Subtle
+		return ic.glyph, colorStyle(ic.color, t.Subtle)
 	}
 	ext := strings.ToLower(filepath.Ext(e.name))
 	if ic, ok := fileExtIcons[ext]; ok {
-		if ic.color != "" {
-			return ic.glyph, lipgloss.NewStyle().Foreground(lipgloss.Color(ic.color))
-		}
-		return ic.glyph, t.Subtle
+		return ic.glyph, colorStyle(ic.color, t.Subtle)
 	}
 	return defaultFileGlyph, t.Muted
 }

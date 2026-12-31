@@ -118,6 +118,14 @@ func BuildPrompt(projectRoot, prompt string) []ContentBlock {
 				mimeType = "application/octet-stream"
 			}
 		}
+		if strings.HasPrefix(mimeType, "image/") {
+			blocks = append(blocks, ContentBlock{
+				Type:     "image",
+				Data:     base64.StdEncoding.EncodeToString(data),
+				MimeType: mimeType,
+			})
+			continue
+		}
 		res := &EmbeddedResource{
 			URI:      "file://" + resolved,
 			MimeType: mimeType,

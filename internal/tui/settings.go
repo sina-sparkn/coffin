@@ -18,7 +18,8 @@ type settingItem struct {
 	cycle func(c *config.Config, dir int)
 }
 
-var themeChoices = []string{"auto", "dark", "light", "high-contrast"}
+var themeChoices = styles.ThemeNames()
+var iconChoices = []string{"unicode", "nerd", "ascii"}
 var termPolicyChoices = []string{"ask", "session", "always"}
 
 func cycleString(cur string, choices []string, dir int) string {
@@ -38,9 +39,43 @@ func settingsItems() []settingItem {
 		{
 			id:    "theme",
 			label: "Theme",
-			desc:  "Color polarity (auto, dark, light, high-contrast)",
+			desc:  "CLI & TUI palette (" + strings.Join(themeChoices, ", ") + ")",
 			value: func(c config.Config) string { return c.Theme },
 			cycle: func(c *config.Config, dir int) { c.Theme = cycleString(c.Theme, themeChoices, dir) },
+		},
+		{
+			id:    "icons",
+			label: "Icons",
+			desc:  "unicode (safe default), nerd (requires Nerd Font), or ascii",
+			value: func(c config.Config) string { return c.Icons },
+			cycle: func(c *config.Config, dir int) { c.Icons = cycleString(c.Icons, iconChoices, dir) },
+		},
+		{
+			id:    "mouse",
+			label: "Mouse Capture",
+			desc:  "Enable click & scroll wheel (off keeps native drag-copy)",
+			value: func(c config.Config) string {
+				if c.MouseEnabled() {
+					return "on"
+				}
+				return "off"
+			},
+			cycle: func(c *config.Config, _ int) {
+				next := !c.MouseEnabled()
+				c.Mouse = &next
+			},
+		},
+		{
+			id:    "reduced_motion",
+			label: "Reduced Motion",
+			desc:  "Use static loading text instead of animating spinner",
+			value: func(c config.Config) string {
+				if c.ReducedMotion {
+					return "on"
+				}
+				return "off"
+			},
+			cycle: func(c *config.Config, _ int) { c.ReducedMotion = !c.ReducedMotion },
 		},
 		{
 			id:    "terminal_policy",
@@ -133,17 +168,10 @@ func (m Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
 		}
 		it := items[clampIndex(m.settingsCursor, len(items))]
 		it.cycle(&m.cfg, dir)
-		// Apply theme live.
-		if it.id == "theme" {
-			m.theme = styles.Resolve(m.cfg.Theme)
-			m.input.SetStyles(m.theme.TextareaStyles())
-			m.launcherFilter.SetStyles(m.theme.TextInputStyles())
-			m.dirs.filter.SetStyles(m.theme.TextInputStyles())
-			m.md = nil
-			m.ensureMarkdownRenderer()
-			if s := m.activeSession(); s != nil {
-				m.refreshViewport(s)
-			}
+		// Apply theme & icon changes live.
+		if it.id == "theme" || it.id == "icons" {
+			m.ascii = strings.EqualFold(m.cfg.Icons, "ascii") || styles.DetectASCII()
+			m.rebuildTheme()
 		}
 		if it.id == "terminal_policy" {
 			for _, s := range m.sessions {

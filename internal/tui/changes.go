@@ -48,7 +48,7 @@ func (s *session) recordFileChange(snap *acp.FileWriteSnapshot) {
 	}
 	fc, ok := s.changes[snap.Path]
 	if !ok {
-		hasSnap := snap.HasSnapshot || !snap.Existed
+		hasSnap := snap.HasSnapshot || !snap.Existed || snap.OldContent != ""
 		added, removed := 0, 0
 		if hasSnap {
 			added, removed = diffStats(snap.Path, snap.OldContent, snap.NewContent)
@@ -137,8 +137,8 @@ func (m *Model) revertFileChange(s *session, fc *fileChange) error {
 
 func renderChangesModal(t styles.Theme, s *session, cursor, scroll int, confirmPath string, sideBySide bool, width, height int) string {
 	desired := 108
-	if sideBySide && width >= 100 {
-		desired = max(108, width-4)
+	if sideBySide && width >= 120 {
+		desired = max(116, width-4)
 	}
 	boxW := modalBoxWidth(width, desired)
 	innerW := max(16, boxW-6)
@@ -198,7 +198,7 @@ func renderChangesModal(t styles.Theme, s *session, cursor, scroll int, confirmP
 		sel := s.changes[s.changeOrder[cursor]]
 		lines = append(lines, t.SectionLine.Render(strings.Repeat(styles.SectionRule, innerW)))
 		diffRaw := t.RenderDiff(sel.path, sel.oldContent, sel.newContent, innerW)
-		if sideBySide && innerW >= 80 {
+		if sideBySide && innerW >= 110 {
 			diffRaw = t.RenderSideBySideDiff(sel.path, sel.oldContent, sel.newContent, innerW)
 		}
 		diffLines := strings.Split(diffRaw, "\n")

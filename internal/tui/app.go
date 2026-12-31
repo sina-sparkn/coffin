@@ -28,62 +28,78 @@ func New(opts Options) Model {
 	if opts.Config != nil {
 		cfg = *opts.Config
 	}
-	t := styles.Resolve(cfg.Theme)
+	ascii := opts.ASCII || styles.DetectASCII() || strings.EqualFold(cfg.Icons, "ascii")
+	t := styles.ResolveWithOptions(cfg.Theme, styles.ThemeOptions{
+		ASCII: ascii,
+		Icons: cfg.Icons,
+	})
 
 	lf := textinput.New()
 	lf.Placeholder = "Search agents or type :command acp ..."
 	lf.Prompt = "> "
 	lf.SetStyles(t.TextInputStyles())
+	lf.SetVirtualCursor(false)
 	lf.Focus()
 
 	sf := textinput.New()
-	sf.Placeholder = "Filter sessions by title, agent, or directory…"
+	sf.Placeholder = "Filter sessions by title, agent, or directory" + t.Glyphs.Ellipsis
 	sf.Prompt = "/ "
 	sf.SetStyles(t.TextInputStyles())
 
 	sr := textinput.New()
-	sr.Placeholder = "New session title…"
+	sr.Placeholder = "New session title" + t.Glyphs.Ellipsis
 	sr.Prompt = ""
 	sr.SetStyles(t.TextInputStyles())
 
 	pf := textinput.New()
-	pf.Placeholder = "Type a command…"
+	pf.Placeholder = "Type a command" + t.Glyphs.Ellipsis
 	pf.Prompt = "> "
 	pf.SetStyles(t.TextInputStyles())
 
 	pkf := textinput.New()
-	pkf.Placeholder = "Filter…"
+	pkf.Placeholder = "Filter" + t.Glyphs.Ellipsis
 	pkf.Prompt = "/ "
 	pkf.SetStyles(t.TextInputStyles())
 
 	cs := textinput.New()
-	cs.Placeholder = "Find in conversation…"
+	cs.Placeholder = "Find in conversation" + t.Glyphs.Ellipsis
 	cs.Prompt = "/ "
 	cs.SetStyles(t.TextInputStyles())
 
 	ts := textinput.New()
-	ts.Placeholder = "Search saved transcripts…"
+	ts.Placeholder = "Search saved transcripts" + t.Glyphs.Ellipsis
 	ts.Prompt = "? "
 	ts.SetStyles(t.TextInputStyles())
 
 	ta := textarea.New()
-	ta.Placeholder = "Ask the agent… (@file, /cmd, !shell)"
+	ta.Placeholder = "Ask the agent" + t.Glyphs.Ellipsis + " (@file, /cmd, !shell)"
 	ta.Prompt = ""
 	ta.ShowLineNumbers = false
 	ta.SetHeight(3)
 	ta.SetStyles(t.TextareaStyles())
+	ta.SetVirtualCursor(false)
 	ta.Focus()
 	ta.CharLimit = 0
+	// Disable textarea's built-in ctrl+v (calls atotto/clipboard directly and
+	// bypasses our PasteMsg / media-type guard with unexported pasteMsg).
+	ta.KeyMap.Paste.SetEnabled(false)
 
 	cat := agents.Catalog()
 	avail := refreshAvailability(cat)
 	sp := spinner.New(
-		spinner.WithSpinner(spinner.Spinner{Frames: []string{"."}, FPS: time.Second / 20}),
+		spinner.WithSpinner(spinner.Spinner{Frames: t.Glyphs.Spinner, FPS: time.Second / 12}),
 		spinner.WithStyle(t.Spinner),
 	)
+	initMode := modeLauncher
+	if opts.Onboarding && opts.InitialAgent == nil {
+		initMode = modeOnboarding
+		lf.Blur()
+		ta.Blur()
+	}
 	m := Model{
 		cfg:              cfg,
 		theme:            t,
+		ascii:            ascii,
 		cwd:              cwd,
 		branch:           detectGitBranch(cwd),
 		db:               opts.DB,
@@ -92,7 +108,8 @@ func New(opts Options) Model {
 		histIdx:          -1,
 		width:            100,
 		height:           30,
-		mode:             modeLauncher,
+		mode:             initMode,
+		onboard:          newOnboardingState(cfg.Theme),
 		sidebarOpen:      cfg.SidebarOpen,
 		showThoughts:     true,
 		notice:           opts.Notice,
@@ -115,7 +132,44 @@ func New(opts Options) Model {
 	}
 	m.refreshLastSession()
 	m.ensureMarkdownRenderer()
+	if opts.Notice != "" {
+		m.recordNotice(styles.BadgeKindWarn, opts.Notice)
+	}
 	return m
+}
+
+func (m *Model) rebuildTheme() {
+	m.ascii = m.ascii || strings.EqualFold(m.cfg.Icons, "ascii")
+	m.theme = styles.ResolveWithOptions(m.cfg.Theme, styles.ThemeOptions{
+		IsDark: m.termIsDark,
+		ASCII:  m.ascii,
+		Icons:  m.cfg.Icons,
+	})
+	ell := m.theme.Glyphs.Ellipsis
+	m.dirs.filter.Placeholder = "filter" + ell
+	m.sessFilter.Placeholder = "Filter sessions by title, agent, or directory" + ell
+	m.sessRename.Placeholder = "New session title" + ell
+	m.paletteFilter.Placeholder = "Type a command" + ell
+	m.pickerFilter.Placeholder = "Filter" + ell
+	m.convSearchInput.Placeholder = "Find in conversation" + ell
+	m.transcriptInput.Placeholder = "Search saved transcripts" + ell
+	m.input.Placeholder = "Ask the agent" + ell + " (@file, /cmd, !shell)"
+	m.input.SetStyles(m.theme.TextareaStyles())
+	m.launcherFilter.SetStyles(m.theme.TextInputStyles())
+	m.dirs.filter.SetStyles(m.theme.TextInputStyles())
+	m.sessFilter.SetStyles(m.theme.TextInputStyles())
+	m.sessRename.SetStyles(m.theme.TextInputStyles())
+	m.paletteFilter.SetStyles(m.theme.TextInputStyles())
+	m.pickerFilter.SetStyles(m.theme.TextInputStyles())
+	m.convSearchInput.SetStyles(m.theme.TextInputStyles())
+	m.transcriptInput.SetStyles(m.theme.TextInputStyles())
+	m.spin.Style = m.theme.Spinner
+	m.spin.Spinner = spinner.Spinner{Frames: m.theme.Glyphs.Spinner, FPS: time.Second / 12}
+	m.md = nil
+	m.ensureMarkdownRenderer()
+	if s := m.activeSession(); s != nil {
+		m.refreshViewport(s)
+	}
 }
 
 func refreshAvailability(cat []agents.Agent) map[string]bool {
@@ -139,7 +193,7 @@ func (m *Model) refreshLastSession() {
 }
 
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{indexFilesCmd(m.cwd)}
+	cmds := []tea.Cmd{tea.RequestBackgroundColor, indexFilesCmd(m.cwd)}
 	if m.initialAgent != nil {
 		cmds = append(cmds, func() tea.Msg { return startAgentMsg{agent: *m.initialAgent} })
 	}
@@ -148,6 +202,27 @@ func (m Model) Init() tea.Cmd {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.BackgroundColorMsg:
+		isDark := msg.IsDark()
+		m.termIsDark = &isDark
+		if strings.EqualFold(m.cfg.Theme, "auto") || m.cfg.Theme == "" {
+			m.rebuildTheme()
+		}
+		return m, nil
+
+	case tea.KeyboardEnhancementsMsg:
+		m.keyDisambig = msg.SupportsKeyDisambiguation()
+		return m, nil
+
+	case tea.ResumeMsg:
+		m.branch = detectGitBranch(m.activeProjectRoot())
+		m.agentAvail = refreshAvailability(m.catalog)
+		m.filterCatalog()
+		m.dirs.reload()
+		m.ensureMarkdownRenderer()
+		m.resizeViewports()
+		return m, indexFilesCmd(m.activeProjectRoot())
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -369,6 +444,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case overlayPicker:
 			m.pickerCursor = clampIndex(m.pickerCursor+delta, len(m.pickerMatches))
+			m.previewSelectedTheme()
 			return m, nil
 		case overlayTranscriptSearch:
 			m.transcriptCursor = clampIndex(m.transcriptCursor+delta, len(m.transcriptResults))
@@ -420,6 +496,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case clipboardPasteMsg:
+		if m.mode != modeChat || m.overlay != overlayNone || m.dirs.focused || m.convSearchActive {
+			return m, nil
+		}
+		if msg.tooLarge {
+			return m, m.setNoticeKind(styles.BadgeKindWarn, msg.mediaType+" exceeds 2 MiB embed cap — save & resize it first")
+		}
+		if len(msg.mediaData) > 0 && strings.HasPrefix(msg.mediaType, "image/") {
+			return m.handleClipboardImagePaste(msg.mediaType, msg.mediaData)
+		}
+		if msg.err != nil {
+			return m, m.setNoticeKind(styles.BadgeKindWarn, "clipboard read failed: "+msg.err.Error())
+		}
+		if msg.mediaType != "" {
+			return m, m.setNoticeKind(styles.BadgeKindWarn, "clipboard holds "+msg.mediaType+" — drag its file path or use @file")
+		}
+		return m.handleChatPaste(msg.content)
+
+	case tea.PasteMsg:
+		if m.mode == modeChat && m.overlay == overlayNone && !m.dirs.focused && !m.convSearchActive {
+			return m.handleChatPaste(msg.Content)
+		}
+		return m, nil
+
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
@@ -438,6 +538,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+const maxNoticeLog = 200
+
+func (m *Model) recordNotice(kind styles.BadgeKind, msg string) {
+	if strings.TrimSpace(msg) == "" {
+		return
+	}
+	m.notices = append(m.notices, noticeEntry{at: time.Now(), kind: kind, text: msg})
+	if len(m.notices) > maxNoticeLog {
+		m.notices = append([]noticeEntry(nil), m.notices[len(m.notices)-maxNoticeLog:]...)
+	}
+}
+
 func (m *Model) setNotice(msg string) tea.Cmd {
 	return m.setNoticeKind(styles.BadgeKindWarn, msg)
 }
@@ -446,8 +558,17 @@ func (m *Model) setNoticeKind(kind styles.BadgeKind, msg string) tea.Cmd {
 	m.notice = msg
 	m.noticeKind = kind
 	m.noticeSeq++
+	m.recordNotice(kind, msg)
+	// Keep errors visible until dismissed or superseded; auto-fade info/success/warnings.
+	if kind == styles.BadgeKindError {
+		return nil
+	}
 	seq := m.noticeSeq
-	return tea.Tick(3*time.Second, func(time.Time) tea.Msg {
+	dur := 3 * time.Second
+	if kind == styles.BadgeKindWarn {
+		dur = 5 * time.Second
+	}
+	return tea.Tick(dur, func(time.Time) tea.Msg {
 		return clearNoticeMsg{seq: seq}
 	})
 }
@@ -458,6 +579,9 @@ func (m *Model) clearNotice() {
 }
 
 func (m *Model) hasActiveSpinner() bool {
+	if m.cfg.ReducedMotion {
+		return false
+	}
 	for _, s := range m.sessions {
 		if s.state == stateConnecting || s.state == stateBusy {
 			return true
@@ -467,7 +591,7 @@ func (m *Model) hasActiveSpinner() bool {
 }
 
 func (m *Model) ensureSpinner() tea.Cmd {
-	if m.spinning {
+	if m.cfg.ReducedMotion || m.spinning {
 		return nil
 	}
 	m.spinning = true
@@ -487,10 +611,10 @@ const completionPopupMaxRows = 8
 
 func (m *Model) popupLines() int {
 	if m.atActive && len(m.atMatches) > 0 {
-		return min(completionPopupMaxRows, len(m.atMatches)) + 4
+		return min(completionPopupMaxRows, len(m.atMatches)) + 5
 	}
 	if m.slActive && len(m.slMatches) > 0 {
-		return min(completionPopupMaxRows, len(m.slMatches)) + 4
+		return min(completionPopupMaxRows, len(m.slMatches)) + 7
 	}
 	return 0
 }
@@ -592,8 +716,13 @@ func (m *Model) chatHeight() int {
 	// header(1) + spacer(1) + tabs(1) + rounded composer(border 2 + inputHeight) + footer(1) + queue + search.
 	// Completion popup overlays the bottom of centerPane so opening it never jumps the layout.
 	extra := 0
-	if s := m.activeSession(); s != nil && len(s.queue) > 0 {
-		extra++
+	if s := m.activeSession(); s != nil {
+		if len(s.queue) > 0 {
+			extra++
+		}
+		if len(s.attachments) > 0 {
+			extra++
+		}
 	}
 	if m.convSearchActive {
 		extra += 3
@@ -603,6 +732,7 @@ func (m *Model) chatHeight() int {
 }
 
 func (m *Model) resizeViewports() {
+	m.ensureMarkdownRenderer()
 	cw := m.chatWidth()
 	ch := m.chatHeight()
 	m.input.SetWidth(max(12, m.width-9))
@@ -619,23 +749,41 @@ func (m *Model) resizeViewports() {
 
 func (m *Model) refreshViewport(s *session) {
 	w := m.chatWidth()
-	var parts []string
 	hasConversation := false
 	for _, b := range s.blocks {
 		if b.kind != blockSystem {
 			hasConversation = true
-		}
-		rendered := b.render(m.theme, w, m.md, m.showThoughts, m.expandTools)
-		if rendered != "" {
-			parts = append(parts, rendered)
+			break
 		}
 	}
+	parts := renderConversationBlocks(m.theme, s.blocks, w, m.md, m.showThoughts, m.expandTools, shortKeyLabel(m.cfg.Keybindings.Tools))
 	if !hasConversation && s.state == stateIdle {
 		parts = append(parts, m.viewEmptyConversation(s, w))
 	}
 	s.renderedBody = strings.Join(parts, "\n\n")
 	m.applyViewportContent(s)
 	s.dirty = false
+}
+
+func (m *Model) toggleExpandTools() tea.Cmd {
+	m.expandTools = !m.expandTools
+	active := m.activeSession()
+	for _, s := range m.sessions {
+		if s == active {
+			m.refreshViewport(s)
+		} else {
+			s.dirty = true
+		}
+	}
+	label := "activity folded (" + shortKeyLabel(m.cfg.Keybindings.Tools) + " expand)"
+	if m.expandTools {
+		label = "activity expanded (" + shortKeyLabel(m.cfg.Keybindings.Tools) + " fold)"
+	}
+	return m.setNoticeKind(styles.BadgeKindInfo, label)
+}
+
+func shortKeyLabel(k string) string {
+	return strings.ReplaceAll(strings.ToLower(k), "ctrl+", "^")
 }
 
 func (m *Model) applyViewportContent(s *session) {
@@ -650,6 +798,8 @@ func (m *Model) applyViewportContent(s *session) {
 	s.vp.SetContent(content)
 	if s.followBottom {
 		s.vp.GotoBottom()
+	} else if maxOff := max(0, s.vp.TotalLineCount()-s.vp.Height()); s.vp.YOffset() > maxOff {
+		s.vp.SetYOffset(maxOff)
 	}
 }
 
@@ -662,18 +812,110 @@ func compositeOverlay(base, modal string, width, height int) string {
 	mh := lipgloss.Height(modal)
 	x := max(0, (width-mw)/2)
 	y := max(0, (height-mh)/2)
+	// Keep short modals slightly above the composer+footer stack when room allows.
+	if maxBottom := height - 6; mh <= maxBottom && y+mh > maxBottom {
+		y = max(1, maxBottom-mh)
+	}
 	baseLayer := lipgloss.NewLayer(base).X(0).Y(0).Z(0)
 	modalLayer := lipgloss.NewLayer(modal).X(x).Y(y).Z(1)
 	comp := lipgloss.NewCompositor(baseLayer, modalLayer)
 	return comp.Render()
 }
 
+func (m Model) programStatus() *tea.ProgramStatus {
+	if m.quitting {
+		return &tea.ProgramStatus{State: tea.ProgramStateIdle, App: "coffin"}
+	}
+	if m.overlay == overlayPermission {
+		return &tea.ProgramStatus{State: tea.ProgramStateBlocked, Kind: tea.ProgramStatusKindPermission, App: "coffin", Message: "permission required"}
+	}
+	if s := m.activeSession(); s != nil {
+		switch s.state {
+		case stateAsking:
+			return &tea.ProgramStatus{State: tea.ProgramStateBlocked, Kind: tea.ProgramStatusKindPermission, App: "coffin", Message: s.title}
+		case stateBusy, stateConnecting:
+			return &tea.ProgramStatus{State: tea.ProgramStateWorking, App: "coffin", Message: s.title}
+		case stateExited:
+			if m.noticeKind == styles.BadgeKindError {
+				return &tea.ProgramStatus{State: tea.ProgramStateError, App: "coffin", Message: m.notice}
+			}
+		}
+	}
+	return &tea.ProgramStatus{State: tea.ProgramStateIdle, App: "coffin"}
+}
+
+func (m Model) viewTooSmall() tea.View {
+	t := m.theme
+	msg := fmt.Sprintf(
+		"%s\n\nNeed at least %dx%d (current %dx%d)\n\n%s",
+		t.SectionTitle.Render("Terminal too small"),
+		minTermWidth, minTermHeight, m.width, m.height,
+		t.Muted.Render("Resize window, or press q / ctrl+c to quit"),
+	)
+	content := lipgloss.Place(max(1, m.width), max(1, m.height), lipgloss.Center, lipgloss.Center, msg)
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.WindowTitle = m.windowTitle()
+	v.ProgramStatus = m.programStatus()
+	return v
+}
+
+func (m Model) activeCursor() *tea.Cursor {
+	if m.overlay != overlayNone || m.dirs.focused || m.convSearchActive {
+		return nil
+	}
+	if m.mode == modeLauncher {
+		c := m.launcherFilter.Cursor()
+		if c == nil {
+			return nil
+		}
+		mainW := m.launcherMainWidth()
+		dw := m.dirWidth()
+		bodyH := max(8, m.height-3)
+		topGap := 0
+		if bodyH >= 24 {
+			topGap = 1
+		}
+		heroH := lipgloss.Height(m.viewLauncherHero(mainW, bodyH, m.readyAgentCount()))
+		xOffset := 2 // filterBox border(1) + padding(1)
+		if dw > 0 {
+			xOffset += dw + 2
+		} else if m.width > mainW {
+			xOffset += (m.width - mainW) / 2
+		}
+		yOffset := 1 + topGap + heroH + 1 + 1 // header(1) + topGap + hero + blank(1) + filterBox top border(1)
+		c.X += xOffset
+		c.Y += yOffset
+		return c
+	}
+	if m.mode == modeChat {
+		c := m.input.Cursor()
+		if c == nil {
+			return nil
+		}
+		compH := m.composerInputHeight()
+		// border(1) + padding(1) + gutter(" > " = 3)
+		c.X += 5
+		// footer(1) + composer bottom border(1) + compH
+		c.Y += m.height - 2 - compH
+		return c
+	}
+	return nil
+}
+
 // View renders the entire Bubble Tea v2 screen.
 func (m Model) View() tea.View {
+	if m.width > 0 && m.height > 0 && (m.width < minTermWidth || m.height < minTermHeight) {
+		return m.viewTooSmall()
+	}
+
 	var base string
-	if m.mode == modeLauncher {
+	switch m.mode {
+	case modeOnboarding:
+		base = m.viewOnboarding()
+	case modeLauncher:
 		base = m.viewLauncher()
-	} else {
+	default:
 		base = m.viewChat()
 	}
 
@@ -700,6 +942,8 @@ func (m Model) View() tea.View {
 		modal = renderChangesModal(m.theme, m.activeSession(), m.changesCursor, m.changesScroll, m.changesConfirm, m.changesSideBySide, m.width, m.height)
 	case overlaySettings:
 		modal = renderSettingsModal(m.theme, m.cfg, m.settingsCursor, m.width, m.height)
+	case overlayNotices:
+		modal = renderNoticesModal(m.theme, m.notices, m.noticeScroll, m.width, m.height)
 	case overlayTranscriptSearch:
 		modal = renderTranscriptSearchModal(m.theme, m.transcriptInput, m.transcriptResults, m.transcriptCursor, m.width, m.height)
 	case overlayPalette:
@@ -716,14 +960,17 @@ func (m Model) View() tea.View {
 
 	body := base
 	if modal != "" {
-		// Trim outer lipgloss.Place padding if a renderer returned a full-screen placement.
 		body = compositeOverlay(base, modal, m.width, m.height)
 	}
 
 	v := tea.NewView(body)
 	v.AltScreen = true
-	v.MouseMode = tea.MouseModeCellMotion
+	if m.cfg.MouseEnabled() {
+		v.MouseMode = tea.MouseModeCellMotion
+	}
 	v.WindowTitle = m.windowTitle()
+	v.ProgramStatus = m.programStatus()
+	v.Cursor = m.activeCursor()
 	return v
 }
 
@@ -863,12 +1110,15 @@ func fitHints(hints []string, sep string, maxW int) string {
 
 func (m Model) shortcutBar() string {
 	t := m.theme
+	sep := t.Muted.Render(" " + t.Glyphs.Sep + " ")
+	helpHint := t.KeyHint("^g", "help")
+	maxW := max(8, m.width-2)
 	if m.notice != "" {
 		kind := m.noticeKind
 		if kind == "" {
 			kind = styles.BadgeKindWarn
 		}
-		return " " + t.Toast(kind, m.notice, max(8, m.width-2))
+		return " " + t.Toast(kind, m.notice, maxW)
 	}
 	hints := []string{t.KeyHint("enter", "open")}
 	if len(m.sessions) > 0 {
@@ -881,9 +1131,29 @@ func (m Model) shortcutBar() string {
 		t.KeyHint("tab", "files"),
 		t.KeyHint("^r", "sessions"),
 		t.KeyHint("^k", "cmds"),
-		t.KeyHint("^g", "help"),
 		t.KeyHint("^c", "quit"),
 	)
-	sep := t.Muted.Render(" · ")
-	return " " + fitHints(hints, sep, max(8, m.width-2))
+	return " " + fitHintsWithAnchor(hints, helpHint, sep, maxW)
+}
+
+// fitHintsWithAnchor drops lower-priority hints from the right while ALWAYS
+// keeping the anchor hint (e.g. help) visible on every width.
+func fitHintsWithAnchor(hints []string, anchor, sep string, maxW int) string {
+	if anchor == "" {
+		return fitHints(hints, sep, maxW)
+	}
+	anchorW := lipgloss.Width(anchor)
+	if anchorW >= maxW {
+		return anchor
+	}
+	sepW := lipgloss.Width(sep)
+	avail := maxW - anchorW - sepW
+	if avail <= 0 {
+		return anchor
+	}
+	prefix := fitHints(hints, sep, avail)
+	if prefix == "" {
+		return anchor
+	}
+	return prefix + sep + anchor
 }

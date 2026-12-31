@@ -18,6 +18,10 @@ import (
 type Theme struct {
 	Name    string
 	NoColor bool
+	ASCII   bool
+	Icons   string
+	Glyphs  Glyphs
+	Box     lipgloss.Border
 	Palette Palette
 
 	Primary      color.Color
@@ -112,6 +116,23 @@ func Default() Theme {
 }
 
 func buildTheme(p Palette, name string, noColor bool) Theme {
+	return buildThemeWithOpts(p, name, noColor, false, "unicode")
+}
+
+func buildThemeWithOpts(p Palette, name string, noColor, ascii bool, icons string) Theme {
+	g := UnicodeGlyphs()
+	box := lipgloss.RoundedBorder()
+	if ascii {
+		g = ASCIIGlyphs()
+		box = lipgloss.ASCIIBorder()
+	}
+	if icons == "" {
+		if ascii {
+			icons = "ascii"
+		} else {
+			icons = "unicode"
+		}
+	}
 	diffAddFg := p.DiffAddFg
 	diffDelFg := p.DiffDelFg
 	var diffAddBg, diffDelBg color.Color = lipgloss.NoColor{}, lipgloss.NoColor{}
@@ -133,6 +154,10 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 	return Theme{
 		Name:    name,
 		NoColor: noColor,
+		ASCII:   ascii,
+		Icons:   icons,
+		Glyphs:  g,
+		Box:     box,
 		Palette: p,
 
 		Primary:      p.Primary,
@@ -170,7 +195,7 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 			Padding(0, 1),
 
 		UserBlock: lipgloss.NewStyle().
-			Border(lipgloss.Border{Left: BorderThick}, false, false, false, true).
+			Border(lipgloss.Border{Left: g.BorderThick}, false, false, false, true).
 			BorderForeground(p.Primary).
 			Padding(0, 1).
 			Foreground(p.FgBase),
@@ -178,26 +203,26 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 			Foreground(p.Secondary).
 			Bold(true),
 		ThoughtText: lipgloss.NewStyle().
-			Border(lipgloss.Border{Left: BorderThin}, false, false, false, true).
+			Border(lipgloss.Border{Left: g.BorderThin}, false, false, false, true).
 			BorderForeground(p.BorderMuted).
 			PaddingLeft(1).
 			Foreground(p.FgMuted).
 			Italic(true),
 		ShellBlock: lipgloss.NewStyle().
-			Border(lipgloss.Border{Left: BorderThick}, false, false, false, true).
+			Border(lipgloss.Border{Left: g.BorderThick}, false, false, false, true).
 			BorderForeground(p.ShellAccent).
 			Padding(0, 1).
 			Foreground(p.FgBase),
 		ToolCard: lipgloss.NewStyle().
-			Border(lipgloss.Border{Left: BorderThin}, false, false, false, true).
+			Border(lipgloss.Border{Left: g.BorderThin}, false, false, false, true).
 			BorderForeground(p.Info).
 			PaddingLeft(1),
 		ToolCardDone: lipgloss.NewStyle().
-			Border(lipgloss.Border{Left: BorderThin}, false, false, false, true).
+			Border(lipgloss.Border{Left: g.BorderThin}, false, false, false, true).
 			BorderForeground(p.Success).
 			PaddingLeft(1),
 		ToolCardFail: lipgloss.NewStyle().
-			Border(lipgloss.Border{Left: BorderThin}, false, false, false, true).
+			Border(lipgloss.Border{Left: g.BorderThin}, false, false, false, true).
 			BorderForeground(p.Error).
 			PaddingLeft(1),
 
@@ -212,32 +237,32 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 		PlanPending: lipgloss.NewStyle().Foreground(p.FgMuted),
 
 		PromptNormalIcon: lipgloss.NewStyle().Foreground(p.Primary).Bold(true).SetString(" > "),
-		PromptNormalDots: lipgloss.NewStyle().Foreground(p.Primary).SetString(" · "),
+		PromptNormalDots: lipgloss.NewStyle().Foreground(p.Primary).SetString("   "),
 		PromptShellIcon:  lipgloss.NewStyle().Foreground(p.OnPrimary).Background(p.ShellAccent).Bold(true).SetString(" ! "),
-		PromptShellDots:  lipgloss.NewStyle().Foreground(p.ShellAccent).SetString(" · "),
+		PromptShellDots:  lipgloss.NewStyle().Foreground(p.ShellAccent).SetString("   "),
 
 		HeroCard: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.Primary).
 			Padding(0, 2),
 		FilterBox: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.BorderMuted).
 			Padding(0, 1),
 		FilterBoxFocus: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.Primary).
 			Padding(0, 1),
 		ComposerBox: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.Primary).
 			Padding(0, 1),
 		ComposerShl: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.ShellAccent).
 			Padding(0, 1),
 		ComposerBlur: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.BorderMuted).
 			Padding(0, 1),
 		DirChip: lipgloss.NewStyle().
@@ -249,12 +274,12 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 			Foreground(p.FgBase).
 			Bold(true),
 		CardSelected: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.Primary).
 			Background(selBg).
 			Padding(0, 1),
 		CardNormal: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.BorderMuted).
 			Padding(0, 1),
 		KeyChip: lipgloss.NewStyle().
@@ -264,14 +289,14 @@ func buildTheme(p Palette, name string, noColor bool) Theme {
 			Padding(0, 1),
 
 		SidebarBox: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(p.Primary).
+			Border(box).
+			BorderForeground(p.BorderMuted).
 			Padding(0, 1),
 		SectionTitle: lipgloss.NewStyle().Foreground(p.FgSubtle).Bold(true),
 		SectionLine:  lipgloss.NewStyle().Foreground(p.BgElevated),
 
 		DialogBox: lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(box).
 			BorderForeground(p.Primary).
 			Padding(1, 2),
 		DialogTitle:  lipgloss.NewStyle().Foreground(p.Secondary).Bold(true),
@@ -357,26 +382,52 @@ func blendTint(fg, bg color.Color, fraction float64) color.Color {
 
 // Truncate safely shortens plain text to maxWidth display cells without breaking UTF-8.
 func Truncate(s string, maxWidth int) string {
+	return TruncateWith(s, maxWidth, Ellipsis)
+}
+
+// Truncate shortens plain text using the theme's ellipsis glyph ("…" or "...").
+func (t Theme) Truncate(s string, maxWidth int) string {
+	return TruncateWith(s, maxWidth, t.Glyphs.Ellipsis)
+}
+
+// TruncateWith safely shortens plain text to maxWidth display cells using ell.
+func TruncateWith(s string, maxWidth int, ell string) string {
 	if maxWidth <= 0 {
 		return ""
 	}
 	if lipgloss.Width(s) <= maxWidth {
 		return s
 	}
-	if maxWidth == 1 {
-		return "…"
+	ew := lipgloss.Width(ell)
+	if maxWidth <= ew {
+		return TruncateHeadASCII(ell, maxWidth)
 	}
 	var b strings.Builder
 	w := 0
+	limit := maxWidth - ew
 	for _, r := range s {
 		rw := lipgloss.Width(string(r))
-		if w+rw > maxWidth-1 {
+		if w+rw > limit {
 			break
 		}
 		b.WriteRune(r)
 		w += rw
 	}
-	b.WriteRune('…')
+	b.WriteString(ell)
+	return b.String()
+}
+
+func TruncateHeadASCII(s string, maxWidth int) string {
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if w+rw > maxWidth {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
 	return b.String()
 }
 
@@ -400,55 +451,42 @@ func (t Theme) Gradient(s string) string {
 	return b.String()
 }
 
-// CoffinAnimFrame renders Coffin's inline animated pulse indicator with a
-// gradient ramp and elapsed timer.
-func (t Theme) CoffinAnimFrame(frame int, elapsed string) string {
-	const (
-		size          = 15
-		maxBirthSteps = 16
-		runes         = "0123456789abcdefABCDEF~!@#$£€%^&*()+=_"
-	)
-	alphabet := []rune(runes)
-	var b strings.Builder
-	b.WriteString("  ")
+// LoadingFrame renders a calm Braille (or ASCII) spinner with optional phase
+// label and elapsed timer. Never emits random gibberish characters.
+func (t Theme) LoadingFrame(frame int, phase, elapsed string) string {
+	frames := t.Glyphs.Spinner
+	if len(frames) == 0 {
+		frames = BrailleFrames
+	}
+	idx := frame % len(frames)
+	if idx < 0 {
+		idx += len(frames)
+	}
+	glyph := frames[idx]
+	label := phase
+	if label == "" {
+		label = "Working" + t.Glyphs.Ellipsis
+	}
+	var spinStr string
 	if t.NoColor {
-		for i := 0; i < size; i++ {
-			birth := (i*7 + 3) % maxBirthSteps
-			if frame < birth {
-				b.WriteString(".")
-				continue
-			}
-			idx := ((frame*11 + i*17) ^ (frame >> 1)) % len(alphabet)
-			if idx < 0 {
-				idx += len(alphabet)
-			}
-			b.WriteRune(alphabet[idx])
-		}
-		if elapsed != "" {
-			b.WriteString(" " + elapsed)
-		}
-		return b.String()
+		spinStr = glyph
+	} else {
+		spinStr = lipgloss.NewStyle().Foreground(t.Secondary).Bold(true).Render(glyph)
 	}
-	ramp := lipgloss.Blend1D(size*3, t.Primary, t.Secondary, t.Primary, t.Secondary)
-	for i := 0; i < size; i++ {
-		colorIdx := (i + frame) % len(ramp)
-		st := lipgloss.NewStyle().Foreground(ramp[colorIdx])
-		birth := (i*7 + 3) % maxBirthSteps
-		if frame < birth {
-			b.WriteString(st.Render("."))
-			continue
-		}
-		idx := ((frame*11 + i*17) ^ (frame >> 1)) % len(alphabet)
-		if idx < 0 {
-			idx += len(alphabet)
-		}
-		b.WriteString(st.Render(string(alphabet[idx])))
-	}
+	out := "  " + spinStr + " " + t.Subtle.Render(label)
 	if elapsed != "" {
-		b.WriteString(" ")
-		b.WriteString(lipgloss.NewStyle().Foreground(t.FgMostSubtle).Render(elapsed))
+		if t.NoColor {
+			out += " " + elapsed
+		} else {
+			out += " " + t.Muted.Render(elapsed)
+		}
 	}
-	return b.String()
+	return out
+}
+
+// CoffinAnimFrame renders Coffin's calm inline loading indicator.
+func (t Theme) CoffinAnimFrame(frame int, elapsed string) string {
+	return t.LoadingFrame(frame, "", elapsed)
 }
 
 // CrushAnimFrame delegates to CoffinAnimFrame for compatibility.
@@ -456,30 +494,36 @@ func (t Theme) CrushAnimFrame(frame int, elapsed string) string {
 	return t.CoffinAnimFrame(frame, elapsed)
 }
 
-// RenderHeader renders Coffin's compact top bar with diagonal accent and right metadata,
-// strictly fitting within width.
+// RenderHeader renders Coffin's calm top bar with right-aligned metadata,
+// leaving generous room even at 80 columns and strictly fitting within width.
 func (t Theme) RenderHeader(width int, rightMeta string) string {
 	if width <= 0 {
 		return ""
 	}
-	brand := " " + t.HeaderCharm.Render(BrandMark+" Coffin") + " " + t.Gradient("ACP") + " "
+	brand := " " + t.HeaderCharm.Render(t.Glyphs.Brand+" Coffin") + " "
 	brandW := lipgloss.Width(brand)
-	if width <= brandW+4 {
-		return Truncate(" "+BrandMark+" Coffin", width)
+	if width <= brandW+2 {
+		return t.Truncate(" "+t.Glyphs.Brand+" Coffin", width)
 	}
-	minDiags := 3
-	maxMetaW := max(0, width-brandW-minDiags-1)
-	metaText := Truncate(rightMeta, maxMetaW)
+	if rightMeta == "" {
+		ruleW := max(0, width-brandW-1)
+		if ruleW == 0 {
+			return brand
+		}
+		return brand + t.HeaderDiag.Render(strings.Repeat(t.Glyphs.SectionRule, ruleW)) + " "
+	}
+	maxMetaW := max(0, width-brandW-3)
+	metaText := t.Truncate(rightMeta, maxMetaW)
 	meta := t.HeaderMeta.Render(metaText)
 	used := brandW + lipgloss.Width(meta) + 1
-	diagCount := max(minDiags, width-used)
-	return brand + t.HeaderDiag.Render(strings.Repeat(HeaderDiag, diagCount)) + " " + meta
+	gap := max(1, width-used)
+	return brand + strings.Repeat(" ", gap) + meta + " "
 }
 
 // RenderSideBySideDiff renders oldText and newText in two aligned columns when
-// maxWidth is wide enough, falling back to unified diff otherwise.
+// maxWidth is wide enough (>=110 inner cols), falling back to unified diff otherwise.
 func (t Theme) RenderSideBySideDiff(path, oldText, newText string, maxWidth int) string {
-	if maxWidth < 80 {
+	if maxWidth < 110 {
 		return t.RenderDiff(path, oldText, newText, maxWidth)
 	}
 	oldLines := strings.Split(strings.TrimSuffix(oldText, "\n"), "\n")
@@ -493,11 +537,11 @@ func (t Theme) RenderSideBySideDiff(path, oldText, newText string, maxWidth int)
 	colW := (maxWidth - 3) / 2
 	addStyle := lipgloss.NewStyle().Foreground(t.DiffAddFg).Background(t.DiffAddBg)
 	delStyle := lipgloss.NewStyle().Foreground(t.DiffDelFg).Background(t.DiffDelBg)
-	sep := t.Muted.Render(" │ ")
+	sep := t.Muted.Render(" " + t.Glyphs.BorderThin + " ")
 
-	header := t.Subtle.Bold(true).Width(colW).Render(Truncate("before: "+path, colW)) +
+	header := t.Subtle.Bold(true).Width(colW).Render(t.Truncate("before: "+path, colW)) +
 		sep +
-		t.Subtle.Bold(true).Width(colW).Render(Truncate("after: "+path, colW))
+		t.Subtle.Bold(true).Width(colW).Render(t.Truncate("after: "+path, colW))
 	out := []string{header}
 	n := max(len(oldLines), len(newLines))
 	for i := 0; i < n; i++ {
@@ -533,7 +577,8 @@ func (t Theme) RenderSideBySideDiff(path, oldText, newText string, maxWidth int)
 	return strings.Join(out, "\n")
 }
 
-// RenderDiff formats oldText→newText as a Charmtone-tinted unified diff.
+// RenderDiff formats oldText→newText as a crisp Charmtone-tinted unified diff
+// with uniform band width and high foreground/background contrast.
 func (t Theme) RenderDiff(path, oldText, newText string, maxWidth int) string {
 	u := udiff.Unified(path, path, oldText, newText)
 	if u == "" {
@@ -542,23 +587,23 @@ func (t Theme) RenderDiff(path, oldText, newText string, maxWidth int) string {
 	if maxWidth < 12 {
 		maxWidth = 12
 	}
-	bandW := min(maxWidth, 64)
 	addStyle := lipgloss.NewStyle().Foreground(t.DiffAddFg).Background(t.DiffAddBg)
 	delStyle := lipgloss.NewStyle().Foreground(t.DiffDelFg).Background(t.DiffDelBg)
 	lines := strings.Split(strings.TrimSuffix(u, "\n"), "\n")
 	var out []string
 	for _, line := range lines {
-		display := Truncate(line, maxWidth)
-		w := max(lipgloss.Width(display), bandW)
+		display := t.Truncate(line, maxWidth)
+		dw := lipgloss.Width(display)
+		pad := strings.Repeat(" ", max(0, maxWidth-dw))
 		switch {
 		case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---"):
 			out = append(out, t.Subtle.Bold(true).Render(display))
 		case strings.HasPrefix(line, "@@"):
 			out = append(out, t.DiffHunk.Render(display))
 		case strings.HasPrefix(line, "+"):
-			out = append(out, addStyle.Width(w).Render(display))
+			out = append(out, addStyle.Render(display+pad))
 		case strings.HasPrefix(line, "-"):
-			out = append(out, delStyle.Width(w).Render(display))
+			out = append(out, delStyle.Render(display+pad))
 		default:
 			out = append(out, t.Subtle.Render(display))
 		}

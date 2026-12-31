@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"charm.land/glamour/v2"
+	glamourStyles "charm.land/glamour/v2/styles"
 	"charm.land/lipgloss/v2"
 	"coffin/internal/acp"
 	"coffin/internal/styles"
@@ -75,23 +77,29 @@ func (b *block) render(t styles.Theme, width int, md *glamour.TermRenderer, show
 	case blockUser:
 		label := lipgloss.NewStyle().Foreground(t.Accent).Bold(true).Render("you")
 		body := wrapText(styles.EscapeControl(b.text, true), max(12, width-4))
-		return t.UserBlock.Width(width).Render(label + "\n" + body)
+		ruleStyle := lipgloss.NewStyle().Foreground(t.Primary)
+		if t.NoColor {
+			ruleStyle = lipgloss.NewStyle()
+		}
+		rule := ruleStyle.Render(strings.Repeat(t.Glyphs.SectionRule, width))
+		return rule + "\n" + t.UserBlock.Width(width).Render(label+"\n"+body) + "\n" + rule
 
 	case blockAgent:
-		label := t.AgentLabel.Render(styles.BrandMark + " assistant")
+		label := t.AgentLabel.Render(t.Glyphs.Brand + " assistant")
 		text := strings.TrimRight(styles.EscapeControl(b.text, true), "\n")
 		if text == "" {
-			return label + "\n" + t.Muted.Render("…")
+			return label + "\n" + t.Muted.Render(t.Glyphs.Ellipsis)
 		}
 		if b.rendered == "" || b.renderW != width || b.renderS != text {
+			cleaned := stripLocalFileLinks(text)
 			if md != nil {
-				if out, err := md.Render(text); err == nil {
+				if out, err := md.Render(cleaned); err == nil {
 					b.rendered = strings.TrimSpace(out)
 				} else {
-					b.rendered = wrapText(text, max(12, width-2))
+					b.rendered = wrapText(cleaned, max(12, width-2))
 				}
 			} else {
-				b.rendered = wrapText(text, max(12, width-2))
+				b.rendered = wrapText(cleaned, max(12, width-2))
 			}
 			b.renderW = width
 			b.renderS = text
@@ -151,19 +159,19 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 	card := t.ToolCard
 	switch tc.Status {
 	case "completed":
-		icon = t.IconSuccess.Render(styles.ToolSuccess)
+		icon = t.IconSuccess.Render(t.Glyphs.ToolSuccess)
 		card = t.ToolCardDone
 	case "failed":
-		icon = t.IconError.Render(styles.ToolError)
+		icon = t.IconError.Render(t.Glyphs.ToolError)
 		card = t.ToolCardFail
 	default:
-		icon = t.IconPending.Render(styles.ToolPending)
+		icon = t.IconPending.Render(t.Glyphs.ToolPending)
 	}
 	title := styles.EscapeControl(tc.Title, false)
 	if title == "" {
 		title = "tool call"
 	}
-	header := icon + " " + t.ToolTitle.Render(styles.Truncate(title, max(12, width-20)))
+	header := icon + " " + t.ToolTitle.Render(t.Truncate(title, max(12, width-20)))
 	if tc.Kind != "" {
 		header += " " + t.Badge(styles.BadgeKindSubtle, styles.EscapeControl(tc.Kind, false))
 	}
@@ -177,7 +185,7 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 				locs = append(locs, lp)
 			}
 		}
-		header += " " + t.Muted.Render(styles.Truncate(strings.Join(locs, ", "), max(10, width/2)))
+		header += " " + t.Muted.Render(t.Truncate(strings.Join(locs, ", "), max(10, width/2)))
 	}
 
 	// Collapse successful tool calls to one compact line unless expanded globally.
@@ -204,7 +212,8 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 			if c.OldText != nil {
 				old = *c.OldText
 			}
-			diff := t.RenderDiff(c.Path, old, c.NewText, max(20, width-6))
+			// Account for ToolCard left border (1) + padding (1) + ToolBody padding (1) + safety (1).
+			diff := t.RenderDiff(c.Path, old, c.NewText, max(20, width-4))
 			if !expanded {
 				diff = limitLines(diff, diffLines)
 			}
@@ -224,6 +233,211 @@ func renderToolCall(t styles.Theme, tc acp.ToolCall, width int, expanded bool) s
 		}
 	}
 	return card.Render(strings.Join(parts, "\n"))
+}
+
+// renderConversationBlocks formats all session blocks. When expandTools is false
+// (the calm Antigravity-style ^o default), every turn—including previous and
+// resumed turns—folds all intermediate thoughts, tool calls, and pre-tool
+// assistant narration between the user prompt and the turn's final answer into
+// one calm summary row.
+func renderConversationBlocks(t styles.Theme, blocks []*block, width int, md *glamour.TermRenderer, showThoughts, expandTools bool, expandKey string) []string {
+	if expandTools {
+		var parts []string
+		for _, b := range blocks {
+			if r := b.render(t, width, md, showThoughts, true); r != "" {
+				parts = append(parts, r)
+			}
+		}
+		return parts
+	}
+
+	var parts []string
+	i := 0
+	for i < len(blocks) {
+		b := blocks[i]
+		if b.kind != blockThought && b.kind != blockTool && b.kind != blockAgent {
+			if r := b.render(t, width, md, showThoughts, false); r != "" {
+				parts = append(parts, r)
+			}
+			i++
+			continue
+		}
+
+		// Collect one contiguous assistant segment until the next user/shell/system/error block.
+		j := i
+		hasActivity := false
+		lastAgentIdx := -1
+		for j < len(blocks) {
+			bk := blocks[j].kind
+			if bk != blockThought && bk != blockTool && bk != blockAgent {
+				break
+			}
+			if bk == blockTool || (bk == blockThought && showThoughts) {
+				hasActivity = true
+			}
+			if bk == blockAgent {
+				lastAgentIdx = j
+			}
+			j++
+		}
+
+		// Preserve the turn's final assistant reply (only if it comes AFTER the last tool/thought).
+		finalReplyIdx := -1
+		if lastAgentIdx >= i {
+			hasActivityAfterLastAgent := false
+			for k := lastAgentIdx + 1; k < j; k++ {
+				if blocks[k].kind == blockTool || (blocks[k].kind == blockThought && showThoughts) {
+					hasActivityAfterLastAgent = true
+					break
+				}
+			}
+			if !hasActivityAfterLastAgent {
+				finalReplyIdx = lastAgentIdx
+			}
+		}
+
+		if hasActivity {
+			var activity []*block
+			for k := i; k < j; k++ {
+				if k == finalReplyIdx {
+					continue
+				}
+				if blocks[k].kind == blockThought && !showThoughts {
+					continue
+				}
+				activity = append(activity, blocks[k])
+			}
+			if s := renderActivitySummary(t, activity, width, showThoughts, expandKey); s != "" {
+				parts = append(parts, s)
+			}
+		} else {
+			// Pure assistant reply with no tools or thoughts: render non-final chunks (final renders below).
+			for k := i; k < j; k++ {
+				if k == finalReplyIdx {
+					continue
+				}
+				if blocks[k].kind == blockAgent {
+					if r := blocks[k].render(t, width, md, showThoughts, false); r != "" {
+						parts = append(parts, r)
+					}
+				}
+			}
+		}
+
+		if finalReplyIdx >= i {
+			if r := blocks[finalReplyIdx].render(t, width, md, showThoughts, false); r != "" {
+				parts = append(parts, r)
+			}
+		}
+		i = j
+	}
+	return parts
+}
+
+func renderActivitySummary(t styles.Theme, group []*block, width int, showThoughts bool, expandKey string) string {
+	thoughts := 0
+	tools := 0
+	notes := 0
+	failed := 0
+	pending := 0
+	var activeTitle string
+	var firstFail string
+	var onlyTool *block
+
+	for _, b := range group {
+		switch b.kind {
+		case blockThought:
+			if showThoughts {
+				thoughts++
+			}
+		case blockAgent:
+			if strings.TrimSpace(b.text) != "" {
+				notes++
+			}
+		case blockTool:
+			tools++
+			onlyTool = b
+			switch b.toolCall.Status {
+			case "failed":
+				failed++
+				if firstFail == "" {
+					firstFail = styles.EscapeControl(b.toolCall.Title, false)
+				}
+			case "completed":
+			default:
+				pending++
+				activeTitle = styles.EscapeControl(b.toolCall.Title, false)
+			}
+		}
+	}
+	if thoughts == 0 && tools == 0 && notes == 0 {
+		return ""
+	}
+	if expandKey == "" {
+		expandKey = "^o"
+	}
+
+	// Single compact tool call with no thoughts, notes, or failure: render as 1 quiet line + hint.
+	if thoughts == 0 && notes == 0 && tools == 1 && failed == 0 && pending == 0 && onlyTool != nil {
+		title := styles.EscapeControl(onlyTool.toolCall.Title, false)
+		if title == "" {
+			title = "tool call"
+		}
+		icon := t.IconSuccess.Render(t.Glyphs.ToolSuccess)
+		line := icon + " " + t.Subtle.Render(t.Truncate(title, max(12, width-18)))
+		if width >= 46 {
+			line += "  " + t.Muted.Render(expandKey+" details")
+		}
+		return line
+	}
+
+	var segs []string
+	if thoughts > 0 {
+		noun := "thought"
+		if thoughts != 1 {
+			noun = "thoughts"
+		}
+		segs = append(segs, fmt.Sprintf("%d %s", thoughts, noun))
+	}
+	if tools > 0 {
+		noun := "tool"
+		if tools != 1 {
+			noun = "tools"
+		}
+		segs = append(segs, fmt.Sprintf("%d %s", tools, noun))
+	}
+	if notes > 0 {
+		noun := "note"
+		if notes != 1 {
+			noun = "notes"
+		}
+		segs = append(segs, fmt.Sprintf("%d %s", notes, noun))
+	}
+
+	sep := " " + t.Glyphs.Sep + " "
+	icon := t.Muted.Render(t.Glyphs.Pointer)
+	statusText := strings.Join(segs, sep)
+	if failed > 0 {
+		icon = t.IconError.Render(t.Glyphs.ToolError)
+		failSeg := fmt.Sprintf("%d failed", failed)
+		if firstFail != "" && width >= 64 {
+			failSeg += ": " + t.Truncate(firstFail, max(8, width/3))
+		}
+		statusText += sep + t.IconError.Render(failSeg)
+	} else if pending > 0 {
+		icon = t.IconPending.Render(t.Glyphs.ToolPending)
+		if activeTitle != "" && width >= 56 {
+			statusText += sep + t.Truncate(activeTitle, max(8, width/3))
+		} else {
+			statusText += sep + fmt.Sprintf("%d running", pending)
+		}
+	}
+
+	hint := ""
+	if width >= 44 {
+		hint = "  " + t.Muted.Render(expandKey+" expand")
+	}
+	return icon + " " + t.Muted.Render(statusText) + hint
 }
 
 // formatConversationMarkdown exports a session's conversation as clean Markdown.
@@ -270,17 +484,64 @@ func truncateRunes(s string, maxRunes int, suffix string) string {
 	return string(r[:maxRunes]) + suffix
 }
 
+var localFileLinkRe = regexp.MustCompile(`\[([^\]]+)\]\(file://[^)]+\)`)
+
+// stripLocalFileLinks simplifies verbose [label](file:///abs/path) links to
+// clean link labels so Glamour doesn't print duplicated file:// URIs inline.
+func stripLocalFileLinks(md string) string {
+	return localFileLinkRe.ReplaceAllString(md, "$1")
+}
+
+func stringPtr(s string) *string { return &s }
+func uintPtr(u uint) *uint       { return &u }
+func boolPtr(b bool) *bool       { return &b }
+
 func newMarkdownRenderer(width int, themeName string) *glamour.TermRenderer {
-	w := max(30, width-4)
-	styleName := "dark"
+	w := max(24, width-2)
+	cfg := glamourStyles.DarkStyleConfig
 	switch themeName {
 	case "light":
-		styleName = "light"
+		cfg = glamourStyles.LightStyleConfig
 	case "no-color":
-		styleName = "notty"
+		cfg = glamourStyles.NoTTYStyleConfig
 	}
+	// Calm Charmtone overrides: drop double left margin, raw ##/### prefixes,
+	// and loud pink inline-code blobs.
+	cfg.Document.Margin = uintPtr(0)
+	cfg.Document.BlockPrefix = ""
+	cfg.Document.BlockSuffix = ""
+	cfg.H1.Prefix = ""
+	cfg.H1.Suffix = ""
+	cfg.H1.BackgroundColor = nil
+	cfg.H2.Prefix = ""
+	cfg.H3.Prefix = ""
+	cfg.H4.Prefix = ""
+	cfg.H5.Prefix = ""
+	cfg.H6.Prefix = ""
+	cfg.Heading.Bold = boolPtr(true)
+	if themeName != "no-color" {
+		cfg.Heading.Color = stringPtr("141")
+		cfg.H1.Color = stringPtr("141")
+		cfg.H2.Color = stringPtr("141")
+		cfg.H3.Color = stringPtr("183")
+		cfg.Code.Prefix = ""
+		cfg.Code.Suffix = ""
+		if themeName == "light" {
+			cfg.Code.Color = stringPtr("57")
+			cfg.Code.BackgroundColor = nil
+			cfg.Heading.Color = stringPtr("57")
+			cfg.H1.Color = stringPtr("57")
+			cfg.H2.Color = stringPtr("57")
+			cfg.H3.Color = stringPtr("62")
+		} else {
+			cfg.Code.Color = stringPtr("183")
+			cfg.Code.BackgroundColor = nil
+		}
+	}
+	cfg.CodeBlock.Margin = uintPtr(1)
+
 	r, err := glamour.NewTermRenderer(
-		glamour.WithStandardStyle(styleName),
+		glamour.WithStyles(cfg),
 		glamour.WithWordWrap(w),
 	)
 	if err != nil {

@@ -96,6 +96,7 @@ func TestModelNameDisplayedInChat(t *testing.T) {
 }
 
 func TestLauncherToadGridSectionsAndNavigation(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	m := New(Options{CWD: t.TempDir()})
 	m.width = 120

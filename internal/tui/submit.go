@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -165,6 +166,7 @@ func (m *Model) persistBlock(s *session, b *block) {
 	}
 	role := "system"
 	content := b.text
+	meta := "{}"
 	switch b.kind {
 	case blockUser:
 		role = "user"
@@ -177,6 +179,9 @@ func (m *Model) persistBlock(s *session, b *block) {
 		if content == "" {
 			content = b.toolCall.Title
 		}
+		if data, err := json.Marshal(b.toolCall); err == nil {
+			meta = string(data)
+		}
 	case blockShell:
 		role = "shell"
 		if b.cmd != "" {
@@ -185,7 +190,7 @@ func (m *Model) persistBlock(s *session, b *block) {
 	case blockError:
 		role = "error"
 	}
-	if err := m.db.SaveMessage(s.sessionPK, b.id, role, content, "{}"); err != nil {
+	if err := m.db.SaveMessage(s.sessionPK, b.id, role, content, meta); err != nil {
 		m.notice = "transcript save failed: " + err.Error()
 		m.noticeKind = styles.BadgeKindWarn
 	}
@@ -200,7 +205,17 @@ func blockFromStoredMessage(msg store.Message) *block {
 	case "thought":
 		return &block{kind: blockThought, text: msg.Content}
 	case "tool":
-		return &block{kind: blockTool, toolCall: acp.ToolCall{Title: msg.Content, Status: "completed"}}
+		tc := acp.ToolCall{Title: msg.Content, Status: "completed"}
+		if msg.MetaJSON != "" && msg.MetaJSON != "{}" {
+			var decoded acp.ToolCall
+			if err := json.Unmarshal([]byte(msg.MetaJSON), &decoded); err == nil {
+				if decoded.Title == "" {
+					decoded.Title = msg.Content
+				}
+				tc = decoded
+			}
+		}
+		return &block{kind: blockTool, toolCall: tc}
 	case "shell":
 		cmd, out := "", msg.Content
 		if strings.HasPrefix(out, "$ ") {

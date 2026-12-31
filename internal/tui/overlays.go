@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"coffin/internal/acp"
 	"coffin/internal/store"
@@ -88,12 +89,25 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 	}
 	lines = append(lines, "")
 
-	// Reserve space for header, consequence note, options, footer, and box chrome.
-	reserved := len(lines) + len(p.opts) + 8
-	if p.fullscreen {
-		reserved = len(lines) + 5
+	// Reserve space for header, consequence note, options, footer, and box chrome (border 2 + padding 2 = 4).
+	noteText := ""
+	if !p.fullscreen && len(p.opts) > p.cursor && p.cursor >= 0 {
+		noteText = permissionConsequence(p.opts[p.cursor].Kind)
 	}
-	viewH := max(3, height-reserved)
+	chrome := 4 // DialogBox border(2) + padding(2)
+	extraNote := 0
+	if noteText != "" {
+		extraNote = 1
+	}
+	spacerLines := 1
+	if height <= 24 {
+		spacerLines = 0
+	}
+	reserved := chrome + len(lines) + spacerLines + len(p.opts) + extraNote + 2
+	if p.fullscreen {
+		reserved = chrome + len(lines) + 2
+	}
+	viewH := max(1, height-reserved-2) // leave 1-row margin top & bottom so borders never collide with composer
 
 	var bodyLines []string
 	if len(diffLines) > 0 {
@@ -101,6 +115,12 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 	} else if len(p.toolCall.RawInput) > 0 {
 		keys := make([]string, 0, len(p.toolCall.RawInput))
 		for k := range p.toolCall.RawInput {
+			// Avoid printing cwd twice when it already appears in the header right above.
+			if k == "cwd" && p.cwd != "" {
+				if fmt.Sprintf("%v", p.toolCall.RawInput[k]) == p.cwd {
+					continue
+				}
+			}
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
@@ -109,7 +129,9 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 			val := styles.EscapeControl(fmt.Sprintf("%v", p.toolCall.RawInput[k]), false)
 			raw = append(raw, fmt.Sprintf("%s: %s", styles.EscapeControl(k, false), val))
 		}
-		bodyLines = strings.Split(wrapText(strings.Join(raw, "\n"), innerW), "\n")
+		if len(raw) > 0 {
+			bodyLines = strings.Split(wrapText(strings.Join(raw, "\n"), innerW), "\n")
+		}
 	}
 
 	scroll := p.scroll
@@ -133,17 +155,16 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 	}
 
 	if !p.fullscreen {
-		if len(p.opts) > p.cursor && p.cursor >= 0 {
-			if note := permissionConsequence(p.opts[p.cursor].Kind); note != "" {
-				lines = append(lines, t.Muted.Render(styles.Truncate(note, innerW)))
-			}
+		if noteText != "" {
+			lines = append(lines, t.Muted.Render(t.Truncate(noteText, innerW)))
 		}
-
-		lines = append(lines, "")
+		if spacerLines > 0 {
+			lines = append(lines, "")
+		}
 		for i, opt := range p.opts {
 			shortcut := permissionShortcut(opt.Kind)
 			prefix := "  "
-			label := styles.Truncate(opt.Name, max(8, innerW-10))
+			label := t.Truncate(opt.Name, max(8, innerW-10))
 			if shortcut != "" {
 				label = "[" + shortcut + "] " + label
 			}
@@ -154,17 +175,21 @@ func renderPermissionModal(t styles.Theme, p *permRequest, queueLen, width, heig
 				} else if strings.HasPrefix(opt.Kind, "reject") {
 					btn = t.BtnReject
 				}
-				lines = append(lines, t.Key.Render(styles.Pointer+" ")+btn.Render(label))
+				lines = append(lines, t.Key.Render(t.Glyphs.Pointer+" ")+btn.Render(label))
 			} else {
 				lines = append(lines, prefix+t.Subtle.Render(label))
 			}
 		}
-		lines = append(lines, t.Muted.Render(styles.Truncate("enter confirm • pgup/pgdn scroll • f full • a/s/A r/R • esc cancel", innerW)))
+		lines = append(lines, t.Muted.Render(t.Truncate("enter confirm "+t.Glyphs.Sep+" pgup/pgdn scroll "+t.Glyphs.Sep+" f full "+t.Glyphs.Sep+" a/s/A r/R "+t.Glyphs.Sep+" esc cancel", innerW)))
 	} else {
-		lines = append(lines, t.Muted.Render(styles.Truncate("pgup/pgdn scroll • f exit full • a/A allow • r/R reject • esc cancel", innerW)))
+		lines = append(lines, t.Muted.Render(t.Truncate("pgup/pgdn scroll "+t.Glyphs.Sep+" f exit full "+t.Glyphs.Sep+" a/A allow "+t.Glyphs.Sep+" r/R reject "+t.Glyphs.Sep+" esc cancel", innerW)))
 	}
 
-	return t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
+	box := t.DialogBox
+	if height <= 24 {
+		box = box.Padding(0, 2)
+	}
+	return box.Width(boxW).Render(strings.Join(lines, "\n"))
 }
 
 func permissionShortcut(kind string) string {
@@ -280,7 +305,21 @@ func renderListModal(t styles.Theme, spec listModalSpec, width, height int) stri
 		listRows := spec.rows
 		start, _ := windowRange(spec.cursor, spec.total, spec.maxRows)
 		if bar := t.RenderScrollbar(spec.total, spec.maxRows, start, len(listRows)); bar != nil && innerW > 16 {
-			listRows = styles.AttachScrollbar(listRows, bar, innerW-1)
+			// Ensure a clean 1-cell gap before the scrollbar track so right-aligned text never gets sliced.
+			rowW := innerW - 2
+			spaced := make([]string, len(listRows))
+			for i, r := range listRows {
+				rw := lipgloss.Width(r)
+				if rw > rowW {
+					r = lipgloss.NewStyle().MaxWidth(rowW).Render(r)
+					rw = lipgloss.Width(r)
+				}
+				if rw < rowW {
+					r += strings.Repeat(" ", rowW-rw)
+				}
+				spaced[i] = r + " "
+			}
+			listRows = styles.AttachScrollbar(spaced, bar, innerW-1)
 		}
 		lines = append(lines, listRows...)
 	}
@@ -291,6 +330,11 @@ func renderListModal(t styles.Theme, spec listModalSpec, width, height int) stri
 	}
 	if spec.footer != "" {
 		lines = append(lines, t.Muted.Render(styles.Truncate(spec.footer, innerW)))
+	}
+	if len(spec.customBody) == 0 && height <= 24 && spec.maxRows > 0 {
+		// Compact vertical padding on 24-row terminals so list modals float cleanly above the composer.
+		box := t.DialogBox.Padding(0, 2).Width(boxW)
+		return box.Render(strings.Join(lines, "\n"))
 	}
 	return t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
 }
@@ -378,37 +422,82 @@ func renderSessionsModal(
 }
 
 func renderPaletteModal(t styles.Theme, filter textinput.Model, items []paletteAction, cursor, width, height int) string {
-	boxW := modalBoxWidth(width, 76)
+	desired := 92
+	boxW := modalBoxWidth(width, desired)
 	innerW := max(12, boxW-6)
+	maxRows := max(4, min(12, height-14))
+	if height <= 24 {
+		maxRows = max(4, min(6, height-18))
+	}
 	spec := listModalSpec{
 		badge:     "COMMAND PALETTE",
 		filter:    &filter,
 		emptyText: "No matching commands.",
 		total:     len(items),
 		cursor:    cursor,
-		maxRows:   max(4, min(12, height-12)),
-		footer:    "↑/↓ move • enter run • esc close",
-		desiredW:  76,
+		maxRows:   maxRows,
+		footer:    "↑/↓ move " + t.Glyphs.Sep + " enter run " + t.Glyphs.Sep + " esc close",
+		desiredW:  desired,
 	}
-	start, end := windowRange(cursor, len(items), spec.maxRows)
+	// Match renderListModal's scrollbar reserve (1 gap + 1 track cell) so right-aligned
+	// keybindings never collide with or get clipped by the scrollbar.
+	rowW := innerW
+	if len(items) > maxRows && innerW > 16 {
+		rowW = innerW - 2
+	}
+
+	start, end := windowRange(cursor, len(items), maxRows)
+	keyCol := 0
+	titleCol := 10
+	for i := start; i < end; i++ {
+		if kw := lipgloss.Width(items[i].key); kw > keyCol {
+			keyCol = kw
+		}
+		if tw := lipgloss.Width(items[i].title); tw > titleCol {
+			titleCol = tw
+		}
+	}
+	showDesc := rowW >= 62 && rowW >= titleCol+keyCol+16
+	if showDesc {
+		titleCol = min(titleCol, max(12, rowW/3))
+	} else {
+		titleCol = min(titleCol, max(12, rowW-keyCol-4))
+	}
+
 	for i := start; i < end; i++ {
 		it := items[i]
-		keyW := lipgloss.Width(it.key)
-		titleW := max(10, innerW-keyW-6)
-		label := styles.Truncate(it.title+" — "+it.desc, titleW)
-		pad := max(1, innerW-lipgloss.Width(label)-keyW-2)
-		if i == cursor {
-			segs := []styles.RowSeg{{Text: label + strings.Repeat(" ", pad), FG: t.FgBase, Bold: true}}
-			if it.key != "" {
-				segs = append(segs, styles.RowSeg{Text: it.key, FG: t.Primary, Bold: true})
-			}
-			spec.rows = append(spec.rows, t.SelectedRow(innerW, segs...))
+		keyStr := fmt.Sprintf("%*s", keyCol, it.key)
+		titleStr := t.Truncate(it.title, titleCol)
+		titlePad := strings.Repeat(" ", max(0, titleCol-lipgloss.Width(titleStr)))
+
+		var descPart string
+		if showDesc {
+			descW := max(4, rowW-2-titleCol-2-keyCol-2)
+			descStr := t.Truncate(it.desc, descW)
+			descPad := strings.Repeat(" ", max(0, descW-lipgloss.Width(descStr)))
+			descPart = descStr + descPad + "  "
 		} else {
-			keyBadge := ""
-			if it.key != "" {
-				keyBadge = t.Muted.Render(it.key)
+			titlePad = strings.Repeat(" ", max(1, rowW-2-lipgloss.Width(titleStr)-keyCol))
+		}
+
+		if i == cursor {
+			segs := []styles.RowSeg{{Text: titleStr + titlePad, FG: t.FgBase, Bold: true}}
+			if showDesc {
+				segs = append(segs, styles.RowSeg{Text: "  " + descPart, FG: t.FgBase})
 			}
-			spec.rows = append(spec.rows, "  "+t.Subtle.Render(label)+strings.Repeat(" ", pad)+keyBadge)
+			if keyCol > 0 {
+				segs = append(segs, styles.RowSeg{Text: keyStr, FG: t.Primary, Bold: true})
+			}
+			spec.rows = append(spec.rows, t.SelectedRow(rowW, segs...))
+		} else {
+			line := "  " + lipgloss.NewStyle().Foreground(t.FgBase).Render(titleStr) + titlePad
+			if showDesc {
+				line += "  " + t.Muted.Render(descPart)
+			}
+			if keyCol > 0 {
+				line += t.Key.Render(keyStr)
+			}
+			spec.rows = append(spec.rows, line)
 		}
 	}
 	return renderListModal(t, spec, width, height)
@@ -436,6 +525,9 @@ func renderPickerModal(t styles.Theme, kind pickerKind, subtitle string, loading
 	case pickerResume:
 		badge = "RESUME"
 		defaultSub = "Resume a previous session"
+	case pickerTheme:
+		badge = "THEMES"
+		defaultSub = "Choose CLI/TUI color theme"
 	case pickerUnknownCmd:
 		badge = "UNKNOWN COMMAND"
 		defaultSub = "Command is not advertised by the agent"
@@ -457,6 +549,9 @@ func renderPickerModal(t styles.Theme, kind pickerKind, subtitle string, loading
 		maxRows:    max(4, min(14, height-12)),
 		footer:     "↑/↓ move • enter select • esc close",
 		desiredW:   84,
+	}
+	if kind == pickerTheme {
+		spec.footer = "↑/↓ preview live • enter save • esc revert"
 	}
 	if kind == pickerRename {
 		spec.customBody = []string{""}
@@ -528,6 +623,75 @@ func renderDoctorModal(t styles.Theme, rows []string, width, height int) string 
 	}
 	lines = append(lines, "")
 	lines = append(lines, t.Muted.Render("esc / enter exit"))
+	return t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
+}
+
+func (m Model) handleNoticesKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "q", "enter":
+		m.overlay = overlayNone
+		return m, nil
+	case "up", "k":
+		m.noticeScroll = max(0, m.noticeScroll-1)
+		return m, nil
+	case "down", "j":
+		m.noticeScroll++
+		return m, nil
+	case "c":
+		m.notices = nil
+		m.noticeScroll = 0
+		return m, nil
+	}
+	return m, nil
+}
+
+func renderNoticesModal(t styles.Theme, entries []noticeEntry, scroll, width, height int) string {
+	boxW := modalBoxWidth(width, 84)
+	innerW := max(12, boxW-6)
+	var lines []string
+	count := fmt.Sprintf("%d", len(entries))
+	lines = append(lines, t.DialogTitleBar("Message Log", innerW, count))
+	lines = append(lines, "")
+	if len(entries) == 0 {
+		lines = append(lines, t.Muted.Render("No messages logged this session."))
+	} else {
+		rows := make([]string, 0, len(entries))
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			ts := e.at.Format("15:04:05")
+			kindTag := "info"
+			kindSt := t.Muted
+			switch e.kind {
+			case styles.BadgeKindError:
+				kindTag = "err "
+				kindSt = t.IconError
+			case styles.BadgeKindWarn:
+				kindTag = "warn"
+				kindSt = lipgloss.NewStyle().Foreground(t.Warning)
+			case styles.BadgeKindSuccess:
+				kindTag = "ok  "
+				kindSt = t.IconSuccess
+			}
+			line := t.Muted.Render(ts) + " " + kindSt.Render(kindTag) + " " + t.Subtle.Render(t.Truncate(e.text, max(8, innerW-15)))
+			rows = append(rows, line)
+		}
+		viewH := max(3, min(14, height-10))
+		maxScroll := max(0, len(rows)-viewH)
+		if scroll > maxScroll {
+			scroll = maxScroll
+		}
+		if scroll < 0 {
+			scroll = 0
+		}
+		end := min(len(rows), scroll+viewH)
+		shown := rows[scroll:end]
+		if bar := t.RenderScrollbar(len(rows), viewH, scroll, len(shown)); bar != nil && innerW > 12 {
+			shown = styles.AttachScrollbar(shown, bar, innerW-1)
+		}
+		lines = append(lines, shown...)
+	}
+	lines = append(lines, "")
+	lines = append(lines, t.Muted.Render(t.Truncate("↑/↓ scroll "+t.Glyphs.Sep+" c clear "+t.Glyphs.Sep+" esc close", innerW)))
 	return t.DialogBox.Width(boxW).Render(strings.Join(lines, "\n"))
 }
 

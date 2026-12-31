@@ -26,4 +26,25 @@ func TestThemeResolutionAndNoColor(t *testing.T) {
 	if got := nc.Gradient("COFFIN"); got == "" {
 		t.Fatal("expected non-empty gradient output in no-color mode")
 	}
+
+	// Every catalog theme resolves, validates, keeps a single accent, and honors contrast.
+	t.Setenv("NO_COLOR", "")
+	for _, info := range ThemeCatalog() {
+		if !IsValidTheme(info.Name) {
+			t.Errorf("expected IsValidTheme(%q)=true", info.Name)
+		}
+		th := Resolve(info.Name)
+		if info.Name != "auto" && th.Name != info.Name {
+			t.Errorf("Resolve(%q) returned name %q", info.Name, th.Name)
+		}
+		if info.Name != "high-contrast" && (th.Palette.Secondary != th.Palette.Primary || th.Palette.Accent != th.Palette.Primary || th.Palette.Focus != th.Palette.Primary) {
+			t.Errorf("theme %q violates single-accent rule", info.Name)
+		}
+		if cr := contrastRatio(th.Palette.FgMuted, th.Palette.BgBase); cr < 4.5 {
+			t.Errorf("theme %q FgMuted/BgBase contrast %.2f < 4.5", info.Name, cr)
+		}
+	}
+	if IsValidTheme("neon-rainbow") {
+		t.Fatal("expected unknown theme rejected")
+	}
 }

@@ -12,7 +12,10 @@ import (
 
 func TestRenderAllScreens(t *testing.T) {
 	captureDir := os.Getenv("COFFIN_CAPTURE_DIR")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	sizes := []struct{ w, h int }{
+		{60, 24},
 		{80, 24},
 		{120, 40},
 		{200, 50},
@@ -143,6 +146,11 @@ func TestRenderAllScreens(t *testing.T) {
 		writeCap("picker_cmd_popup", mc.View().Content, sz.w, sz.h)
 		mc.openModelPicker(s)
 		writeCap("picker_model", mc.View().Content, sz.w, sz.h)
+
+		// 7b. ^k Command Palette
+		mc.openPalette()
+		mc.paletteCursor = 2
+		writeCap("palette", mc.View().Content, sz.w, sz.h)
 
 		// 8. Errors
 		mc, s = newChat(stateExited)

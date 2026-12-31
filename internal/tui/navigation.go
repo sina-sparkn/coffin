@@ -16,13 +16,33 @@ import (
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
+	if key == "ctrl+z" {
+		return m, tea.Suspend
+	}
+
+	if m.width > 0 && m.height > 0 && (m.width < minTermWidth || m.height < minTermHeight) {
+		if key == "q" || key == "ctrl+c" {
+			return m.confirmQuit()
+		}
+		return m, nil
+	}
+
 	if key == "ctrl+c" {
 		if m.overlay == overlayQuit {
+			return m.confirmQuit()
+		}
+		// Per /tui-design: an idle quit with nothing to lose exits immediately.
+		hasDraft := strings.TrimSpace(m.input.Value()) != ""
+		if len(m.sessions) == 0 && !hasDraft {
 			return m.confirmQuit()
 		}
 		m.quitCursor = 0
 		m.overlay = overlayQuit
 		return m, nil
+	}
+
+	if m.mode == modeOnboarding && m.overlay == overlayNone {
+		return m.handleOnboardingKey(msg)
 	}
 
 	switch m.overlay {
@@ -34,6 +54,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleChangesKey(key)
 	case overlaySettings:
 		return m.handleSettingsKey(key)
+	case overlayNotices:
+		return m.handleNoticesKey(key)
 	case overlayTranscriptSearch:
 		return m.handleTranscriptSearchKey(msg)
 	case overlayPalette:
@@ -81,6 +103,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key == m.cfg.Keybindings.Sessions {
 		return m, m.openSessionsModal()
 	}
+	if m.mode == modeChat && key == m.cfg.Keybindings.Tools {
+		return m, m.toggleExpandTools()
+	}
 
 	if m.dirs.focused && m.dirWidth() > 0 {
 		return m.handleDirKey(msg)
@@ -110,16 +135,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.ensureMarkdownRenderer()
 		m.resizeViewports()
 		return m, nil
-	case m.cfg.Keybindings.Tools:
-		m.expandTools = !m.expandTools
-		if s := m.activeSession(); s != nil {
-			m.refreshViewport(s)
-		}
-		label := "tool cards: compact"
-		if m.expandTools {
-			label = "tool cards: expanded"
-		}
-		return m, m.setNoticeKind(styles.BadgeKindInfo, label)
 	case m.cfg.Keybindings.Changes:
 		m.openChangesModal()
 		return m, nil
@@ -362,6 +377,15 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if strings.TrimSpace(m.input.Value()) == "" {
 			return m.closeActiveSession()
 		}
+	case "ctrl+v":
+		return m, readClipboardCmd()
+	case "backspace":
+		if s != nil && m.input.Value() == "" && len(s.attachments) > 0 {
+			last := s.attachments[len(s.attachments)-1]
+			s.attachments = s.attachments[:len(s.attachments)-1]
+			m.resizeViewports()
+			return m, m.setNoticeKind(styles.BadgeKindInfo, "removed "+filepath.Base(last.relPath))
+		}
 	case "pgup":
 		if s != nil {
 			s.followBottom = false
@@ -500,12 +524,29 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "enter":
 		text := strings.TrimSpace(m.input.Value())
-		if text == "" {
+		hasAttach := s != nil && len(s.attachments) > 0
+		if text == "" && !hasAttach {
 			return m, nil
 		}
 		// Keep prompt text in the composer when the active agent has already exited.
 		if s != nil && s.state == stateExited && !strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "!") && !strings.HasPrefix(text, "$") {
 			return m, m.setNotice("agent exited — prompt kept")
+		}
+		if hasAttach {
+			var tokens []string
+			for _, a := range s.attachments {
+				tok := "@" + a.relPath
+				if strings.Contains(a.relPath, " ") {
+					tok = `@"` + a.relPath + `"`
+				}
+				tokens = append(tokens, tok)
+			}
+			if text == "" {
+				text = strings.Join(tokens, " ")
+			} else {
+				text += "\n" + strings.Join(tokens, " ")
+			}
+			s.attachments = nil
 		}
 		m.input.Reset()
 		m.atActive = false
@@ -513,6 +554,9 @@ func (m Model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.histIdx = -1
 		m.histDraft = ""
 		m.syncComposerHeight()
+		if hasAttach {
+			m.resizeViewports()
+		}
 		return m.submitInput(text)
 
 	case "up":

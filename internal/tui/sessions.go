@@ -124,8 +124,9 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 		s.busySince = time.Time{}
 		m.resizeViewports()
 		readyMsg := fmt.Sprintf("Ready • session %s", ev.SessionID)
+		resumedHistory := s.client != nil && (s.client.ResumedVia() == "load" && s.replayCleared || s.client.ResumedVia() == "resume")
 		if s.client != nil && s.client.ResumedVia() == "load" && s.replayCleared {
-			readyMsg += " (loaded full history from agent)"
+			readyMsg = "resumed (full history loaded)"
 		} else if s.client != nil && s.client.ResumedVia() == "resume" {
 			hasLocal := false
 			for _, blk := range s.blocks {
@@ -135,12 +136,16 @@ func (m Model) handleACPEvent(sessionID int, ev acp.Event) (tea.Model, tea.Cmd) 
 				}
 			}
 			if hasLocal {
-				readyMsg += " (resumed via session/resume; showing local transcript)"
+				readyMsg = "resumed (local transcript)"
 			} else {
-				readyMsg += " (resumed via session/resume; no local transcript saved)"
+				readyMsg = "resumed (no local transcript)"
 			}
 		}
-		s.appendBlock(&block{kind: blockSystem, text: readyMsg})
+		if resumedHistory {
+			extraCmds = append(extraCmds, m.setNoticeKind(styles.BadgeKindInfo, readyMsg))
+		} else {
+			s.appendBlock(&block{kind: blockSystem, text: readyMsg})
+		}
 		if m.db != nil && s.sessionPK == 0 {
 			pk, err := m.db.CreateSession(s.title, s.agent.Name, s.agent.Identity, ev.SessionID, s.cwd, s.agent.Command)
 			if err != nil {

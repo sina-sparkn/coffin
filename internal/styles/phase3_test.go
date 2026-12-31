@@ -46,6 +46,14 @@ func TestPhase3PaletteContrastAndNoColor(t *testing.T) {
 			if crMutedSurf < 4.0 {
 				t.Errorf("%s FgMuted/BgSurface contrast %.2f < 4.0", tc.name, crMutedSurf)
 			}
+			// Diff text must always stay readable on its blended background tint.
+			th := buildTheme(tc.p, tc.name, false)
+			if crAdd := contrastRatio(th.DiffAddFg, th.DiffAddBg); crAdd < 4.5 {
+				t.Errorf("%s DiffAddFg/DiffAddBg contrast %.2f < 4.5", tc.name, crAdd)
+			}
+			if crDel := contrastRatio(th.DiffDelFg, th.DiffDelBg); crDel < 4.5 {
+				t.Errorf("%s DiffDelFg/DiffDelBg contrast %.2f < 4.5", tc.name, crDel)
+			}
 			// Single brand accent color across Primary/Secondary/Accent/Focus.
 			if tc.p.Secondary != tc.p.Primary || tc.p.Accent != tc.p.Primary || tc.p.Focus != tc.p.Primary {
 				t.Errorf("%s expected single accent color: primary=%v secondary=%v accent=%v focus=%v",

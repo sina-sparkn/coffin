@@ -8,6 +8,7 @@ import (
 )
 
 func TestCtrlCDoubleCheckAndFarewellBanner(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()
 	m := New(Options{CWD: root})

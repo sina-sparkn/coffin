@@ -65,6 +65,13 @@ func (m *Model) jumpToConvMatch(delta int) {
 	n := len(m.convSearchMatches)
 	m.convSearchCursor = (m.convSearchCursor + delta + n) % n
 	targetID := m.convSearchMatches[m.convSearchCursor]
+	// Auto-expand folded thoughts/tools so jumping to a match actually reveals it.
+	if !m.expandTools {
+		if blk := s.findBlockByID(targetID); blk != nil && (blk.kind == blockThought || blk.kind == blockTool) {
+			m.expandTools = true
+			m.refreshViewport(s)
+		}
+	}
 
 	// Compute approximate line offset of targetID in the rendered viewport.
 	w := m.chatWidth()

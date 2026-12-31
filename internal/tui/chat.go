@@ -17,15 +17,13 @@ func (m Model) viewChat() string {
 		return m.viewLauncher()
 	}
 
-	// Visual cleanup: when the sidebar is open, don't repeat directory, branch,
-	// model, mode, and context percentage in the top header bar.
+	// When the sidebar is open, avoid repeating directory, branch, model, mode, and ctx%.
+	// When closed, prioritize model/mode/ctx% ahead of long directory paths so 80-col
+	// headers never truncate operational state.
 	headerMeta := ""
 	if m.sidebarWidth() == 0 {
+		sep := " " + t.Glyphs.Sep + " "
 		var meta []string
-		meta = append(meta, prettyDir(s.cwd))
-		if m.branch != "" {
-			meta = append(meta, m.branch)
-		}
 		if model := s.modelDisplayName(); model != "" {
 			meta = append(meta, model)
 		}
@@ -36,7 +34,15 @@ func (m Model) viewChat() string {
 			pct := float64(s.usageUsed) / float64(s.usageSize) * 100
 			meta = append(meta, fmt.Sprintf("%.0f%%", pct))
 		}
-		headerMeta = strings.Join(meta, " · ")
+		if m.width >= 96 {
+			if m.branch != "" {
+				meta = append(meta, m.branch)
+			}
+			meta = append(meta, prettyDir(s.cwd))
+		} else {
+			meta = append(meta, prettyDir(s.cwd))
+		}
+		headerMeta = strings.Join(meta, sep)
 	}
 	header := t.RenderHeader(m.width, headerMeta)
 
@@ -49,8 +55,10 @@ func (m Model) viewChat() string {
 		centerLines := strings.Split(centerRaw, "\n")
 		centerRaw = strings.Join(styles.AttachScrollbar(centerLines, bar, cw-1), "\n")
 	}
-	if popup := m.viewCompletionPopup(cw); popup != "" {
-		centerRaw = overlayBottom(centerRaw, popup, cw, ch)
+	if m.overlay == overlayNone {
+		if popup := m.viewCompletionPopup(cw); popup != "" {
+			centerRaw = overlayBottom(centerRaw, popup, cw, ch)
+		}
 	}
 	centerPane := lipgloss.NewStyle().Width(cw).Height(ch).Render(centerRaw)
 	mainPane := centerPane
@@ -62,6 +70,7 @@ func (m Model) viewChat() string {
 	}
 
 	queueBar := m.viewPromptQueue(s, m.width)
+	attachBar := m.viewAttachments(s, m.width)
 	searchBar := ""
 	if m.convSearchActive {
 		searchBar = m.viewConvSearchBar(m.width)
@@ -93,10 +102,14 @@ func (m Model) viewChat() string {
 		dot = t.StatusDot("exited")
 	}
 	statusText := s.agent.ShortName
-	footerLeft := " " + dot + " " + t.Muted.Render(styles.Truncate(statusText, max(12, m.width/2)))
+	if !s.followBottom && !m.convSearchActive && m.width >= 60 {
+		statusText += " " + t.Glyphs.Sep + " paused"
+	}
+	footerLeft := " " + dot + " " + t.Muted.Render(t.Truncate(statusText, max(12, m.width/2)))
 	rightMax := max(8, m.width-lipgloss.Width(footerLeft)-2)
 
-	// Single consolidated list of necessary shortcuts strictly in the bottom footer bar.
+	// Single consolidated list of shortcuts in the bottom footer bar.
+	// Lower-priority hints drop from the right, while ^g help ALWAYS stays anchored.
 	var footerRight string
 	if m.notice != "" {
 		kind := m.noticeKind
@@ -112,30 +125,37 @@ func (m Model) viewChat() string {
 		case s.state == stateBusy || s.state == stateConnecting:
 			hints = append(hints, t.KeyHint("esc", "stop"))
 		}
+		if !s.followBottom && !m.convSearchActive {
+			hints = append(hints, t.KeyHint("end", "bottom"))
+		}
 		if len(s.queue) > 0 {
 			hints = append(hints, t.KeyHint("alt+e/d", "queue"))
 		}
 		hints = append(hints,
-			t.KeyHint("tab", "files"),
 			t.KeyHint("^k", "cmds"),
+			t.KeyHint("tab", "files"),
 			t.KeyHint("^r", "sessions"),
 			t.KeyHint("^n", "new"),
 		)
-		if len(m.sessions) > 1 {
-			hints = append(hints, t.KeyHint(fmt.Sprintf("alt+1..%d", min(9, len(m.sessions))), "tabs"))
-		}
 		if len(s.changeOrder) > 0 {
 			hints = append(hints, t.KeyHint("^y", fmt.Sprintf("changes(%d)", len(s.changeOrder))))
 		} else {
 			hints = append(hints, t.KeyHint("^y", "changes"))
 		}
+		if len(m.sessions) > 1 {
+			hints = append(hints, t.KeyHint(fmt.Sprintf("alt+1..%d", min(9, len(m.sessions))), "tabs"))
+		}
+		toolsLabel := "expand"
+		if m.expandTools {
+			toolsLabel = "fold"
+		}
 		hints = append(hints,
-			t.KeyHint("^o", "tools"),
-			t.KeyHint("^g", "help"),
+			t.KeyHint(shortKeyLabel(m.cfg.Keybindings.Tools), toolsLabel),
 			t.KeyHint("^c", "quit"),
 		)
-		sep := t.Muted.Render(" · ")
-		footerRight = fitHints(hints, sep, rightMax)
+		sep := t.Muted.Render(" " + t.Glyphs.Sep + " ")
+		anchor := t.KeyHint("^g", "help")
+		footerRight = fitHintsWithAnchor(hints, anchor, sep, rightMax)
 	}
 	gap := max(1, m.width-lipgloss.Width(footerLeft)-lipgloss.Width(footerRight)-1)
 	footer := footerLeft + strings.Repeat(" ", gap) + footerRight
@@ -143,6 +163,9 @@ func (m Model) viewChat() string {
 	parts := []string{header, "", tabBar, mainPane}
 	if queueBar != "" {
 		parts = append(parts, queueBar)
+	}
+	if attachBar != "" {
+		parts = append(parts, attachBar)
 	}
 	if searchBar != "" {
 		parts = append(parts, searchBar)
@@ -283,6 +306,32 @@ func (m Model) viewPromptQueue(s *session, width int) string {
 	return " " + styles.Truncate(row, max(12, width-2))
 }
 
+func (m Model) viewAttachments(s *session, width int) string {
+	if s == nil || len(s.attachments) == 0 {
+		return ""
+	}
+	t := m.theme
+	var total int64
+	names := make([]string, 0, len(s.attachments))
+	for _, a := range s.attachments {
+		total += a.size
+		names = append(names, strings.TrimPrefix(a.relPath, ".coffin/attachments/"))
+	}
+	badgeLabel := "ATTACHED"
+	if len(s.attachments) > 1 {
+		badgeLabel = fmt.Sprintf("ATTACHED %d", len(s.attachments))
+	}
+	head := t.Badge(styles.BadgeKindSuccess, badgeLabel)
+	summary := fmt.Sprintf("%s (%s)", strings.Join(names, ", "), formatByteSize(total))
+	hint := t.Muted.Render(" " + t.Glyphs.Sep + " bksp removes")
+	if strings.TrimSpace(m.input.Value()) != "" || width < 58 {
+		hint = ""
+	}
+	maxSummary := max(10, width-lipgloss.Width(head)-lipgloss.Width(hint)-4)
+	row := head + " " + t.Subtle.Render(styles.Truncate(summary, maxSummary)) + hint
+	return " " + row
+}
+
 func (m Model) viewEmptyConversation(s *session, width int) string {
 	t := m.theme
 	var caps []string
@@ -313,6 +362,12 @@ func (m Model) viewLoadingBar(s *session, _ int) string {
 	if s == nil || (s.state != stateConnecting && s.state != stateBusy) {
 		return ""
 	}
+	phase := "Working" + m.theme.Glyphs.Ellipsis
+	if s.state == stateConnecting {
+		phase = "Connecting" + m.theme.Glyphs.Ellipsis
+	} else if s.thinking {
+		phase = "Thinking" + m.theme.Glyphs.Ellipsis
+	}
 	elapsed := ""
 	if !s.busySince.IsZero() {
 		d := time.Since(s.busySince)
@@ -322,7 +377,11 @@ func (m Model) viewLoadingBar(s *session, _ int) string {
 			elapsed = fmt.Sprintf("%ds", int(d.Seconds()))
 		}
 	}
-	return m.theme.CoffinAnimFrame(m.spinFrame, elapsed)
+	frame := m.spinFrame
+	if m.cfg.ReducedMotion {
+		frame = 0
+	}
+	return m.theme.LoadingFrame(frame, phase, elapsed)
 }
 
 func (m Model) viewSidebar(s *session, width, height int) string {
@@ -458,15 +517,20 @@ func (m Model) viewCompletionPopup(width int) string {
 				itemRows = append(itemRows, "  "+highlightMatch(label, m.atQuery, t.Subtle, t.Key))
 			}
 		}
-		if bar := t.RenderScrollbar(total, limit, start, len(itemRows)); bar != nil && innerW > 8 {
+		if bar := t.RenderScrollbar(total, limit, start, len(itemRows)); bar != nil && innerW > 10 {
 			itemRows = styles.AttachScrollbar(itemRows, bar, innerW-1)
 		}
 		rows = append(rows, itemRows...)
+		hint := t.Muted.Render(t.Truncate("↑/↓ move "+t.Glyphs.Sep+" enter attach "+t.Glyphs.Sep+" esc close", innerW))
+		if t.ASCII {
+			hint = t.Muted.Render(t.Truncate("up/down move | enter attach | esc close", innerW))
+		}
+		rows = append(rows, hint)
 		return t.SidebarBox.Width(boxW).Render(strings.Join(rows, "\n"))
 	}
 	if m.slActive && len(m.slMatches) > 0 {
 		total := len(m.slMatches)
-		boxW := min(width, 84)
+		boxW := min(width, 92)
 		innerW := max(16, boxW-4)
 		limit := min(completionPopupMaxRows, total)
 		start := adjustScrollOffset(m.slCursor, m.slOffset, limit, total)
@@ -474,107 +538,100 @@ func (m Model) viewCompletionPopup(width int) string {
 
 		meta := fmt.Sprintf("%d/%d", m.slCursor+1, total)
 		headerLabel := "COMMANDS"
-		if s := m.activeSession(); s != nil && s.agent.ShortName != "" && innerW >= 46 {
-			headerLabel = "Commands · " + s.agent.ShortName
+		if s := m.activeSession(); s != nil && s.agent.ShortName != "" && innerW >= 40 {
+			headerLabel = "Commands " + t.Glyphs.Sep + " " + s.agent.ShortName
 		}
 		rows := []string{t.PanelHeader(headerLabel, innerW, true, meta), ""}
 
-		// Aligned 4 columns: name, argument hint, description, source.
-		nameCol := 6
-		hintCol := 0
-		srcCol := 7 // len("builtin")
+		// Clean 2-column layout (name | description) with optional muted "agent" tag
+		// only on non-builtin exceptions. Full signature + arg hint live cleanly in
+		// the detail strip below so no single long hint steals columns from every row.
+		bar := t.RenderScrollbar(total, limit, start, end-start)
+		rowW := innerW
+		if bar != nil && innerW > 14 {
+			rowW = innerW - 2 // leave a 1-cell breathing gap before the scrollbar track
+		}
+
+		nameCol := 8
 		for i := start; i < end; i++ {
-			c := m.slMatches[i]
-			if nl := lipgloss.Width("/" + c.name); nl > nameCol {
+			if nl := lipgloss.Width("/" + m.slMatches[i].name); nl > nameCol {
 				nameCol = nl
 			}
-			if hl := lipgloss.Width(c.hint); hl > hintCol {
-				hintCol = hl
-			}
 		}
-		showHint := innerW >= 46 && hintCol > 0
-		showSrc := innerW >= 40
-		nameCol = min(nameCol, max(8, innerW/3))
-		hintCol = min(hintCol, max(6, innerW/5))
-		if !showHint {
-			hintCol = 0
-		}
-		if !showSrc {
-			srcCol = 0
-		}
-		descW := innerW - 2 - nameCol - srcCol
-		if showHint {
-			descW -= hintCol + 1
-		}
-		if showSrc {
-			descW -= 1
-		}
-		descW = max(4, descW-2)
+		nameCol = min(nameCol, max(10, rowW/3))
 
 		itemRows := make([]string, 0, end-start)
-		rowW := innerW
-		bar := t.RenderScrollbar(total, limit, start, end-start)
-		if bar != nil && innerW > 12 {
-			rowW = innerW - 1
-			descW = max(4, descW-1)
-		}
 		for i := start; i < end; i++ {
 			c := m.slMatches[i]
-			nameStr := styles.Truncate("/"+c.name, nameCol)
+			nameStr := t.Truncate("/"+c.name, nameCol)
 			namePad := strings.Repeat(" ", max(0, nameCol-lipgloss.Width(nameStr)))
-			hintStr := ""
-			hintPad := ""
-			if showHint {
-				hintStr = styles.Truncate(c.hint, hintCol)
-				hintPad = strings.Repeat(" ", max(0, hintCol-lipgloss.Width(hintStr))) + " "
+
+			tag := ""
+			if !c.builtin {
+				tag = "agent"
 			}
-			descStr := styles.Truncate(c.desc, descW)
+			tagReserve := 0
+			if tag != "" && rowW > nameCol+16 {
+				tagReserve = len(tag) + 2
+			} else {
+				tag = ""
+			}
+			descW := max(4, rowW-2-nameCol-2-tagReserve)
+			descStr := t.Truncate(c.desc, descW)
 			descPad := strings.Repeat(" ", max(0, descW-lipgloss.Width(descStr)))
-			srcStr := ""
-			srcFG := t.FgMuted
-			if showSrc {
-				if c.builtin {
-					srcStr = "builtin"
-				} else {
-					srcStr = "agent"
-					srcFG = t.Info
-				}
-				srcStr = fmt.Sprintf("%*s", srcCol, srcStr)
-			}
 
 			if i == m.slCursor {
 				segs := []styles.RowSeg{
-					{Text: nameStr + namePad + " ", FG: t.Primary, Bold: true},
+					{Text: nameStr + namePad + "  ", FG: t.Primary, Bold: true},
+					{Text: descStr + descPad, FG: t.FgBase},
 				}
-				if showHint {
-					segs = append(segs, styles.RowSeg{Text: hintStr + hintPad, FG: t.FgMuted})
-				}
-				segs = append(segs, styles.RowSeg{Text: descStr + descPad, FG: t.FgBase})
-				if showSrc {
-					segs = append(segs, styles.RowSeg{Text: " " + srcStr, FG: srcFG, Italic: !c.builtin})
+				if tag != "" {
+					segs = append(segs, styles.RowSeg{Text: "  " + tag, FG: t.Info, Italic: true})
 				}
 				itemRows = append(itemRows, t.SelectedRow(rowW, segs...))
 			} else {
 				nameRend := highlightMatch(nameStr, m.slQuery, lipgloss.NewStyle().Foreground(t.FgBase), t.Key)
-				line := "  " + nameRend + namePad + " "
-				if showHint {
-					line += t.Muted.Render(hintStr + hintPad)
-				}
-				line += t.Muted.Render(descStr + descPad)
-				if showSrc {
-					st := t.Muted
-					if !c.builtin {
-						st = lipgloss.NewStyle().Foreground(t.Info).Italic(true)
-					}
-					line += " " + st.Render(srcStr)
+				line := "  " + nameRend + namePad + "  " + t.Muted.Render(descStr+descPad)
+				if tag != "" {
+					line += "  " + lipgloss.NewStyle().Foreground(t.Info).Italic(true).Render(tag)
 				}
 				itemRows = append(itemRows, line)
 			}
 		}
-		if bar != nil && innerW > 12 {
-			itemRows = styles.AttachScrollbar(itemRows, bar, rowW)
+		if bar != nil && innerW > 14 {
+			// Insert 1-cell gap between row content and scrollbar track.
+			spaced := make([]string, len(itemRows))
+			for i, r := range itemRows {
+				rw := lipgloss.Width(r)
+				if rw < rowW {
+					r += strings.Repeat(" ", rowW-rw)
+				}
+				spaced[i] = r + " "
+			}
+			itemRows = styles.AttachScrollbar(spaced, bar, innerW-1)
 		}
 		rows = append(rows, itemRows...)
+
+		// Selected-command detail strip: full signature, arg hint, and source without truncation pressure.
+		rows = append(rows, t.SectionLine.Render(strings.Repeat(t.Glyphs.SectionRule, innerW)))
+		sel := m.slMatches[clampIndex(m.slCursor, total)]
+		sig := "/" + sel.name
+		if sel.hint != "" {
+			sig += " " + sel.hint
+		}
+		src := ""
+		if !sel.builtin {
+			src = " [agent]"
+		}
+		detailText := sel.desc + src
+		availDesc := max(4, innerW-lipgloss.Width(sig)-3)
+		rows = append(rows, t.Key.Render(t.Truncate(sig, max(8, innerW-4)))+" "+t.Subtle.Render(t.Truncate(detailText, availDesc)))
+
+		hint := t.Muted.Render(t.Truncate("↑/↓ move "+t.Glyphs.Sep+" tab fill "+t.Glyphs.Sep+" enter run "+t.Glyphs.Sep+" esc close", innerW))
+		if t.ASCII {
+			hint = t.Muted.Render(t.Truncate("up/down move | tab fill | enter run | esc close", innerW))
+		}
+		rows = append(rows, hint)
 		return t.SidebarBox.Width(boxW).Render(strings.Join(rows, "\n"))
 	}
 	return ""

@@ -15,11 +15,11 @@ var coffinWordmark = []string{
 }
 
 // RenderLogo renders the Coffin block-letter wordmark with a CIELAB
-// Secondary->Primary gradient. In compact mode (or narrow widths), it emits a
-// crisp single-line wordmark.
+// Secondary->Primary gradient. In compact mode, narrow widths, or ASCII mode,
+// it emits a crisp single-line wordmark.
 func (t Theme) RenderLogo(maxWidth int, compact bool) string {
-	if compact || maxWidth < lipgloss.Width(coffinWordmark[0]) {
-		return t.Gradient(BrandMark + " COFFIN")
+	if compact || t.ASCII || maxWidth < lipgloss.Width(coffinWordmark[0]) {
+		return t.Gradient(t.Glyphs.Brand + " COFFIN")
 	}
 
 	lineW := lipgloss.Width(coffinWordmark[0])

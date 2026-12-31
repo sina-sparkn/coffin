@@ -93,6 +93,57 @@ func TestCLISmoke(t *testing.T) {
 		}
 	})
 
+	t.Run("themes_and_flag", func(t *testing.T) {
+		cfgHome := t.TempDir()
+		env := append(append([]string{}, stateEnv...), "XDG_CONFIG_HOME="+cfgHome, "NO_COLOR=")
+		out, err := runCmd(t, bin, env, "themes")
+		if err != nil {
+			t.Fatalf("coffin themes failed: %v\n%s", err, out)
+		}
+		for _, want := range []string{"auto", "dark", "light", "ocean", "mint", "sunset", "orchid", "mono"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("coffin themes missing %q:\n%s", want, out)
+			}
+		}
+		out, err = runCmd(t, bin, env, "theme", "ocean")
+		if err != nil {
+			t.Fatalf("coffin theme ocean failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "Default theme set to ocean") {
+			t.Errorf("unexpected theme set output:\n%s", out)
+		}
+		// Unknown --theme fails clearly.
+		if _, err := runCmd(t, bin, env, "agents", "--theme", "neon-rainbow"); err == nil {
+			t.Errorf("expected error for unknown --theme flag")
+		}
+		// COFFIN_THEME env accepted.
+		envMint := append(append([]string{}, env...), "COFFIN_THEME=mint")
+		if out, err := runCmd(t, bin, envMint, "agents"); err != nil {
+			t.Fatalf("COFFIN_THEME=mint coffin agents failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("no_tui_flag", func(t *testing.T) {
+		out, err := runCmd(t, bin, stateEnv, "--no-tui")
+		if err != nil {
+			t.Fatalf("coffin --no-tui failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "non-interactive mode") || !strings.Contains(out, "agents:") {
+			t.Errorf("unexpected --no-tui output:\n%s", out)
+		}
+	})
+
+	t.Run("non_tty_stdout_skips_tui", func(t *testing.T) {
+		// runCmd captures stdout via bytes.Buffer (non-TTY), so default command must not emit alt-screen escapes.
+		out, err := runCmd(t, bin, stateEnv)
+		if err != nil {
+			t.Fatalf("non-tty coffin failed: %v\n%s", err, out)
+		}
+		if strings.Contains(out, "\x1b[?1049h") || !strings.Contains(out, "non-interactive mode") {
+			t.Errorf("expected plain non-interactive output for piped stdout, got:\n%s", out)
+		}
+	})
+
 	t.Run("replay", func(t *testing.T) {
 		logFile := filepath.Join(t.TempDir(), "wire.log")
 		content := strings.Join([]string{

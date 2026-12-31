@@ -146,18 +146,24 @@ func (m Model) helpContentLines(tab helpTab, innerW int) []string {
 			{"f1 / " + kb.Help, "Open this Help modal"},
 			{"ctrl+n", "Open Agent Store to start a new session"},
 			{kb.Sessions, "Open Session Browser (search, rename, delete)"},
-			{"ctrl+c", "Stop agents and quit Coffin"},
+			{"ctrl+z", "Suspend to shell (fg resumes and refreshes)"},
+			{"ctrl+c", "Quit immediately when idle; confirm if active"},
 		})
+		newlineHint := "alt+enter / ctrl+j"
+		if m.keyDisambig {
+			newlineHint = "shift+enter / alt+enter"
+		}
 		addGroup("CHAT & COMPOSER", [][2]string{
 			{"enter", "Send prompt (queues if busy/connecting)"},
-			{"shift/alt+enter", "Insert newline in prompt (also ctrl+j)"},
+			{newlineHint, "Insert newline in prompt"},
 			{"↑ / ↓", "Navigate popup or recall prompt history"},
 			{"tab", "Accept completion or switch focus to FILES"},
 			{"esc", "Cancel shell / connecting / active turn"},
 			{"alt+e / alt+d", "Edit or drop last queued prompt"},
-			{kb.Tools, "Expand or collapse completed tool cards"},
+			{kb.Tools, "Expand or fold agent thoughts & tool activity"},
 			{kb.Search, "Find inside active conversation"},
 			{kb.Changes, "Open Changes panel (d side-by-side, r revert)"},
+			{"/notices", "Open session message/error log"},
 			{"pgup / pgdn", "Scroll conversation (also mouse wheel)"},
 		})
 		addGroup("PANELS & TABS", [][2]string{
