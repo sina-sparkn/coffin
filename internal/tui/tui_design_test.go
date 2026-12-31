@@ -388,6 +388,46 @@ func TestCtrlOWorksOnResumedAndPreviousChats(t *testing.T) {
 	}
 }
 
+func TestChatBottomAlignsWithFilesBorder(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	root := t.TempDir()
+	m := New(Options{CWD: root})
+	m.width, m.height = 120, 30
+	m.dirs.open = true
+	m.dirs.reload()
+	s := makeTestSession(1, "Align", "Antigravity", root, stateIdle, m.chatWidth(), m.chatHeight())
+	var lines []string
+	for i := 0; i < 40; i++ {
+		lines = append(lines, "- line filler")
+	}
+	lines = append(lines, "- final reply line")
+	s.appendBlock(&block{kind: blockAgent, text: strings.Join(lines, "\n")})
+	s.followBottom = true
+	m.sessions = []*session{s}
+	m.mode = modeChat
+	m.resizeViewports()
+
+	view := stripTestANSI(m.View().Content)
+	rows := strings.Split(view, "\n")
+	borderRow := -1
+	for i, r := range rows {
+		if strings.HasPrefix(r, "╰") && strings.Contains(r, "╯") && i < len(rows)-6 {
+			borderRow = i
+			break
+		}
+	}
+	if borderRow < 0 {
+		t.Fatalf("expected FILES bottom border row in view:\n%s", view)
+	}
+	afterBorder := strings.TrimSpace(rows[borderRow][strings.Index(rows[borderRow], "╯")+len("╯"):])
+	if afterBorder != "" {
+		t.Fatalf("expected chat text and scrollbar to stop above FILES bottom border, got %q on row %d", afterBorder, borderRow)
+	}
+	if !strings.Contains(rows[borderRow-1], "final reply line") {
+		t.Fatalf("expected final chat line directly above FILES bottom border, got row %d=%q", borderRow-1, rows[borderRow-1])
+	}
+}
+
 func TestUnicodeAndCJKTruncation(t *testing.T) {
 	th := styles.Default()
 	got := th.Truncate("こんにちは世界", 7)

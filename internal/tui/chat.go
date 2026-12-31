@@ -50,14 +50,15 @@ func (m Model) viewChat() string {
 
 	cw := m.chatWidth()
 	ch := m.chatHeight()
+	vpH := m.chatViewportHeight()
 	centerRaw := s.vp.View()
-	if bar := t.RenderScrollbar(s.vp.TotalLineCount(), s.vp.Height(), s.vp.YOffset(), ch); bar != nil && cw > 12 {
+	if bar := t.RenderScrollbar(s.vp.TotalLineCount(), s.vp.Height(), s.vp.YOffset(), vpH); bar != nil && cw > 12 {
 		centerLines := strings.Split(centerRaw, "\n")
 		centerRaw = strings.Join(styles.AttachScrollbar(centerLines, bar, cw-1), "\n")
 	}
 	if m.overlay == overlayNone {
 		if popup := m.viewCompletionPopup(cw); popup != "" {
-			centerRaw = overlayBottom(centerRaw, popup, cw, ch)
+			centerRaw = overlayBottom(centerRaw, popup, cw, vpH)
 		}
 	}
 	centerPane := lipgloss.NewStyle().Width(cw).Height(ch).Render(centerRaw)

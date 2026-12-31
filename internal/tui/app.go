@@ -731,14 +731,22 @@ func (m *Model) chatHeight() int {
 	return max(4, m.height-4-compH-extra)
 }
 
+func (m *Model) chatViewportHeight() int {
+	ch := m.chatHeight()
+	if m.dirWidth() > 0 || m.sidebarWidth() > 0 {
+		return max(3, ch-1)
+	}
+	return ch
+}
+
 func (m *Model) resizeViewports() {
 	m.ensureMarkdownRenderer()
 	cw := m.chatWidth()
-	ch := m.chatHeight()
+	vpH := m.chatViewportHeight()
 	m.input.SetWidth(max(12, m.width-9))
 	for _, s := range m.sessions {
 		s.vp.SetWidth(cw)
-		s.vp.SetHeight(ch)
+		s.vp.SetHeight(vpH)
 		if s == m.activeSession() {
 			m.refreshViewport(s)
 		} else {
